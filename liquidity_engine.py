@@ -1,33 +1,46 @@
-"""FRED-backed G3 Global Liquidity Monitor (3-Pillar 0-100 Composite).
+"""Howell Balance-Sheet Capacity (V4) & V3 Guppy/ROC Capital Allocation Cockpit.
 
-Fetches official central bank balance sheets and full-history market stress series
-from FRED, normalizes all balance-sheet series to Billions of USD, and computes:
-  - Quantity Pillar (30%): G3 Liquidity (US Net Liquidity + ECB USD + BOJ USD)
-      * US Net Liquidity = WALCL/1000 - WDTGAL/1000 - RRPONTSYD (all Wednesday point-in-time)
-      * ECB USD = (ECBASSETSW/1000) * DEXUSEU
-      * BOJ USD = (JPNASSETS/10) / DEXJPUS
-  - Impulse Pillar (50%): 26-week (6M) % rate of change of G3 Liquidity
-  - Stress Pillar (20%): Inverted equal-weight mean of full-history series
-      (BAA10Y, NFCI, and DTWEXBGS 26W ROC). All 3 components are required so the
-      formula never silently drifts over the backtest window.
+Models global liquidity after Michael Howell's (CrossBorder Capital) framework:
+  - Shadow Monetary Base Velocity (40%): G3 Central Banks (US Net Liq + ECB USD +
+      BoJ USD) + Foreign Official Treasury Custody (WMTSECL1) + Shadow Money Market
+      Pool (WRMFNS). Scored on 55% 6M ROC + 45% 3M ROC percentiles.
+  - Collateral Multiplier & Shadow Leverage Velocity (35%):
+      Collateral Multiplier = 1 / (1 + MOVE / 100) from daily ICE BofA ^MOVE
+      (falls back to 20D trading-day DGS10 realized vol when unavailable).
+      Scored on 45% CM 6M ROC + 20% CM 3M ROC + 35% NFCILEVERAGE 26W chg (inv).
+  - Offshore USD & Plumbing Stress Guard (25%):
+      35% Broad USD 6M ROC (inv) + 25% ^MOVE level (inv) + 20% BAA10Y (inv) +
+      20% NFCI (inv).
 
-Tactical watch series (BAMLH0A3HYC, SOFR, DFF) are fetched for current KPI display
-and CSV reference only — they are excluded from the 10-year composite score.
+Anti-whipsaw regime confirmation:
+  - Hysteresis deadbands (Expansion hold >=55, Contraction hold <45, Stress hold <25)
+  - 2-week consecutive confirmation required to switch regimes, except acute Stress (<12).
+
+Tactical watch series (BAMLH0A3HYC, SOFR, DFF, SOFRVOL) drive the live Credit Alarm
+and repo-volume display without distorting the 10-year composite score.
+
+When market prices are available (via `allocation_engine`), also renders the
+V3 (Howell Liquidity + Weekly GMMA + 13W/26W ROC + Leader Rotation) Weekly Action
+Ticket, interactive deposit calculator, and point-in-time backtest into `docs/index.html`.
 
 Writes:
   - data/liquidity_history.csv
+  - data/move_history.csv (via allocation_engine)
+  - data/market_prices.csv (via allocation_engine)
+  - data/allocation_history.csv (via allocation_engine)
   - docs/index.html
 """
 
 from __future__ import annotations
 
 import html
+import json
 import os
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Set
+from typing import Any, Dict, Optional, Set
 
 import numpy as np
 import pandas as pd
@@ -43,8 +56,15 @@ MAX_RETRIES = 3
 ROLLING_PCT_WEEKS = 252  # ~5-year lookback for 0-100 percentile scaling
 MIN_PCT_PERIODS = 52
 MOMENTUM_WEEKS = 26      # 6-month impulse
+INFLECTION_WEEKS = 13    # 3-month inflection
+DGS10_VOL_DAYS = 20      # ~1-month trading-day realized yield volatility
+DGS10_VOL_MIN_PERIODS = 15
+
+CREDIT_ALARM_CCC_OAS_PCT = 10.0
+CREDIT_ALARM_SOFR_EFFR_BPS = 15.0
 
 MAX_WEEKLY_STALE_DAYS = 14
+MAX_LAGGED_WEEKLY_STALE_DAYS = 30
 MAX_MONTHLY_STALE_DAYS = 65
 
 DATA_OUTPUT_PATH = Path("data") / "liquidity_history.csv"
@@ -61,11 +81,16 @@ DOTENV_PATH = Path(".env")
 #   DEXJPUS     : JPY per 1 USD (Daily)                -> / 1.0
 #   BAA10Y      : Percent (Daily, 1986-present)        -> / 1.0
 #   NFCI        : Index (Weekly, 1971-present)         -> / 1.0
-#   DTWEXBGS    : Index (Daily, 2006-present)          -> / 1.0
-# Optional tactical watch (display / CSV only, NOT scored in composite):
-#   BAMLH0A3HYC : Percent (Daily, rolling ~3Y history) -> / 1.0
-#   SOFR        : Percent (Daily, 2018-present)        -> / 1.0
-#   DFF         : Percent (Daily, 1954-present)        -> / 1.0
+#   DTWEXBGS     : Index (Daily, 2006-present)          -> / 1.0
+#   DGS10        : Percent (Daily, 1962-present)        -> / 1.0
+#   WMTSECL1     : Millions of USD (Weekly, Wed level)  -> / 1000.0 => Billions USD
+#   WRMFNS       : Billions of USD (Weekly, H.6 ~16d)   -> / 1.0    => Billions USD
+#   NFCILEVERAGE : Index (Weekly, Chicago Fed Leverage) -> / 1.0
+# Optional tactical watch (display / credit alarm only, NOT scored in composite):
+#   BAMLH0A3HYC  : Percent (Daily, rolling ~3Y history) -> / 1.0
+#   SOFR         : Percent (Daily, 2018-present)        -> / 1.0
+#   DFF          : Percent (Daily, 1954-present)        -> / 1.0
+#   SOFRVOL      : Billions of USD/day (Daily)          -> / 1.0
 FRED_SERIES: Dict[str, tuple[str, float]] = {
     "WALCL": ("fed_assets_bn", 1000.0),
     "WDTGAL": ("tga_bn", 1000.0),
@@ -74,13 +99,18 @@ FRED_SERIES: Dict[str, tuple[str, float]] = {
     "DEXUSEU": ("eur_usd", 1.0),
     "JPNASSETS": ("boj_assets_jpy_bn", 10.0),
     "DEXJPUS": ("jpy_per_usd", 1.0),
+    "WMTSECL1": ("foreign_custody_bn", 1000.0),
+    "WRMFNS": ("mmf_shadow_bn", 1.0),
+    "NFCILEVERAGE": ("nfci_leverage", 1.0),
     "BAA10Y": ("baa10y_pct", 1.0),
     "NFCI": ("nfci", 1.0),
     "DTWEXBGS": ("broad_usd", 1.0),
+    "DGS10": ("dgs10_pct", 1.0),
     # Optional tactical watch
     "BAMLH0A3HYC": ("ccc_oas_pct", 1.0),
     "SOFR": ("sofr_pct", 1.0),
     "DFF": ("effr_pct", 1.0),
+    "SOFRVOL": ("sofr_vol_bn", 1.0),
 }
 
 CORE_DAILY_WEEKLY_SERIES: Set[str] = {
@@ -90,12 +120,16 @@ CORE_DAILY_WEEKLY_SERIES: Set[str] = {
     "ECBASSETSW",
     "DEXUSEU",
     "DEXJPUS",
+    "WMTSECL1",
+    "NFCILEVERAGE",
     "BAA10Y",
     "NFCI",
     "DTWEXBGS",
+    "DGS10",
 }
+CORE_LAGGED_WEEKLY_SERIES: Set[str] = {"WRMFNS"}
 CORE_MONTHLY_SERIES: Set[str] = {"JPNASSETS"}
-OPTIONAL_SERIES: Set[str] = {"BAMLH0A3HYC", "SOFR", "DFF"}
+OPTIONAL_SERIES: Set[str] = {"BAMLH0A3HYC", "SOFR", "DFF", "SOFRVOL"}
 
 CSV_COLUMNS = [
     "fed_assets_bn",
@@ -106,18 +140,40 @@ CSV_COLUMNS = [
     "boj_usd_bn",
     "g3_liquidity_bn",
     "g3_6m_roc_pct",
+    "g3_3m_roc_pct",
+    "foreign_custody_bn",
+    "mmf_shadow_bn",
+    "shadow_monetary_base_bn",
+    "smb_6m_roc_pct",
+    "smb_3m_roc_pct",
+    "move_index",
+    "collateral_mult",
+    "cm_6m_roc_pct",
+    "cm_3m_roc_pct",
+    "nfci_leverage",
+    "nfci_lev_26w_chg",
     "baa10y_pct",
     "nfci",
     "broad_usd",
     "usd_6m_roc_pct",
+    "dgs10_vol_bps",
     "ccc_oas_pct",
     "sofr_effr_bps",
+    "sofr_vol_bn",
     "qty_score",
+    "smb_score",
+    "capacity_score",
+    "plumbing_score",
     "impulse_score",
+    "inflection_score",
     "stress_score",
     "composite",
     "is_provisional",
+    "raw_regime",
     "regime",
+    "regime_weeks",
+    "regime_changed",
+    "credit_alarm",
 ]
 
 ROUND_DIGITS: Dict[str, int] = {
@@ -129,14 +185,32 @@ ROUND_DIGITS: Dict[str, int] = {
     "boj_usd_bn": 2,
     "g3_liquidity_bn": 2,
     "g3_6m_roc_pct": 3,
+    "g3_3m_roc_pct": 3,
+    "foreign_custody_bn": 2,
+    "mmf_shadow_bn": 2,
+    "shadow_monetary_base_bn": 2,
+    "smb_6m_roc_pct": 3,
+    "smb_3m_roc_pct": 3,
+    "move_index": 2,
+    "collateral_mult": 4,
+    "cm_6m_roc_pct": 3,
+    "cm_3m_roc_pct": 3,
+    "nfci_leverage": 4,
+    "nfci_lev_26w_chg": 4,
     "baa10y_pct": 3,
     "nfci": 4,
     "broad_usd": 3,
     "usd_6m_roc_pct": 3,
+    "dgs10_vol_bps": 2,
     "ccc_oas_pct": 3,
     "sofr_effr_bps": 2,
+    "sofr_vol_bn": 2,
     "qty_score": 2,
+    "smb_score": 2,
+    "capacity_score": 2,
+    "plumbing_score": 2,
     "impulse_score": 2,
+    "inflection_score": 2,
     "stress_score": 2,
     "composite": 2,
 }
@@ -264,6 +338,7 @@ def fetch_fred_series(
 def validate_freshness(
     raw_series: Dict[str, pd.Series],
     max_weekly_stale_days: int = MAX_WEEKLY_STALE_DAYS,
+    max_lagged_weekly_stale_days: int = MAX_LAGGED_WEEKLY_STALE_DAYS,
     max_monthly_stale_days: int = MAX_MONTHLY_STALE_DAYS,
 ) -> None:
     """Fail loudly if any core FRED series is missing or stale relative to WALCL."""
@@ -283,6 +358,17 @@ def validate_freshness(
         if age_days > max_weekly_stale_days:
             stale_errors.append(
                 f"{series_id}: last obs {s.index.max().date()} is {age_days}d behind WALCL ({walcl_last.date()}), limit {max_weekly_stale_days}d"
+            )
+
+    for series_id in sorted(CORE_LAGGED_WEEKLY_SERIES):
+        s = raw_series.get(series_id)
+        if s is None or s.empty:
+            stale_errors.append(f"{series_id}: missing/empty")
+            continue
+        age_days = (walcl_last - s.index.max()).days
+        if age_days > max_lagged_weekly_stale_days:
+            stale_errors.append(
+                f"{series_id}: last obs {s.index.max().date()} is {age_days}d behind WALCL ({walcl_last.date()}), limit {max_lagged_weekly_stale_days}d"
             )
 
     for series_id in sorted(CORE_MONTHLY_SERIES):
@@ -322,7 +408,7 @@ def rolling_percentile_rank(
 
 
 def classify_regime(row: pd.Series) -> str:
-    """Classify macro liquidity regime with reduced false-alarm Risk-Off gating."""
+    """Classify instant weekly macro liquidity regime (raw, pre-confirmation)."""
     stress = row.get("stress_score")
     composite = row.get("composite")
 
@@ -337,11 +423,105 @@ def classify_regime(row: pd.Series) -> str:
     return "Neutral / Chop"
 
 
+def classify_confirmed_regimes(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply hysteresis deadbands and 2-week confirmation to reduce whipsaws.
+
+    Rules relative to current confirmed regime:
+      - Stress entry: stress < 12, or (stress < 20 & composite < 50); stay while stress < 25.
+      - Expansion entry: composite >= 60; stay while composite >= 55.
+      - Contraction entry: composite < 40; stay while composite < 45.
+      - Otherwise Neutral / Chop.
+      - Requires 2 consecutive weeks in a new candidate regime to switch,
+        EXCEPT acute Stress / Risk-Off (stress < 12), which flips immediately.
+    """
+    regimes: list[object] = []
+    streaks: list[int] = []
+    changed: list[bool] = []
+
+    cur: Optional[str] = None
+    cur_streak = 0
+    cand: Optional[str] = None
+    cand_streak = 0
+
+    for _, row in df.iterrows():
+        comp = row.get("composite")
+        stress = row.get("stress_score")
+        if pd.isna(comp) or pd.isna(stress):
+            regimes.append(np.nan)
+            streaks.append(0)
+            changed.append(False)
+            continue
+
+        c = float(comp)
+        st = float(stress)
+
+        if cur is None:
+            cur = classify_regime(row)
+            cur_streak = 1
+            cand = None
+            cand_streak = 0
+            regimes.append(cur)
+            streaks.append(cur_streak)
+            changed.append(False)
+            continue
+
+        if st < 12.0 or (st < 20.0 and c < 50.0):
+            target = "Stress / Risk-Off"
+        elif cur == "Stress / Risk-Off" and st < 25.0:
+            target = "Stress / Risk-Off"
+        elif c >= 60.0 or (cur == "Expansion (Risk-On)" and c >= 55.0):
+            target = "Expansion (Risk-On)"
+        elif c < 40.0 or (cur == "Contraction (Headwind)" and c < 45.0):
+            target = "Contraction (Headwind)"
+        else:
+            target = "Neutral / Chop"
+
+        did_change = False
+        if target == cur:
+            cur_streak += 1
+            cand = None
+            cand_streak = 0
+        elif target == "Stress / Risk-Off" and st < 12.0:
+            cur = target
+            cur_streak = 1
+            cand = None
+            cand_streak = 0
+            did_change = True
+        else:
+            if target == cand:
+                cand_streak += 1
+            else:
+                cand = target
+                cand_streak = 1
+            if cand_streak >= 2:
+                cur = target
+                cur_streak = cand_streak
+                cand = None
+                cand_streak = 0
+                did_change = True
+            else:
+                cur_streak += 1
+
+        regimes.append(cur)
+        streaks.append(cur_streak)
+        changed.append(did_change)
+
+    return pd.DataFrame(
+        {
+            "regime": regimes,
+            "regime_weeks": streaks,
+            "regime_changed": changed,
+        },
+        index=df.index,
+    )
+
+
 def build_liquidity_dataset(
     raw_series: Dict[str, pd.Series],
     check_freshness: bool = True,
+    move_series: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
-    """Align raw FRED series to WALCL Wednesdays and compute G3 3-pillar scores."""
+    """Align raw FRED series & ^MOVE to WALCL Wednesdays and compute Howell V4 scores."""
     if check_freshness:
         validate_freshness(raw_series)
     elif "WALCL" not in raw_series or raw_series["WALCL"].empty:
@@ -358,57 +538,123 @@ def build_liquidity_dataset(
     daily_index = pd.date_range(start=min_date, end=max_date, freq="D")
 
     monthly_cols = {FRED_SERIES[sid][0] for sid in CORE_MONTHLY_SERIES}
+    lagged_weekly_cols = {FRED_SERIES[sid][0] for sid in CORE_LAGGED_WEEKLY_SERIES}
     daily_df = pd.DataFrame(index=daily_index)
     for col_name, s in converted.items():
         if s.empty:
             daily_df[col_name] = np.nan
             continue
-        limit = MAX_MONTHLY_STALE_DAYS if col_name in monthly_cols else MAX_WEEKLY_STALE_DAYS
+        if col_name in monthly_cols:
+            limit = MAX_MONTHLY_STALE_DAYS
+        elif col_name in lagged_weekly_cols:
+            limit = MAX_LAGGED_WEEKLY_STALE_DAYS
+        else:
+            limit = MAX_WEEKLY_STALE_DAYS
         daily_df[col_name] = s.reindex(daily_index).ffill(limit=limit)
+
+    # Compute 20-day realized 10Y Treasury yield volatility on raw trading-day DGS10
+    # BEFORE calendar-day ffill so weekend flat-fills do not distort volatility.
+    dgs10_raw = converted.get("dgs10_pct", pd.Series(dtype="float64"))
+    if not dgs10_raw.empty:
+        dgs10_vol_raw = (
+            dgs10_raw.diff()
+            .rolling(DGS10_VOL_DAYS, min_periods=DGS10_VOL_MIN_PERIODS)
+            .std()
+            * np.sqrt(252.0)
+            * 100.0
+        )
+        daily_df["dgs10_vol_bps"] = dgs10_vol_raw.reindex(daily_index).ffill(limit=MAX_WEEKLY_STALE_DAYS)
+    else:
+        daily_df["dgs10_vol_bps"] = np.nan
+
+    if move_series is not None and not move_series.empty:
+        mv = move_series.sort_index()
+        mv = mv[~mv.index.duplicated(keep="last")]
+        daily_df["move_index"] = mv.reindex(daily_index).ffill(limit=MAX_WEEKLY_STALE_DAYS)
+    else:
+        daily_df["move_index"] = np.nan
 
     walcl_dates = converted["fed_assets_bn"].index.sort_values()
     df = daily_df.reindex(walcl_dates).copy()
     df.index.name = "date"
 
-    # Central Bank Balance Sheets (all in Billions of USD)
+    # Fall back seamlessly to 20D realized 10Y yield volatility wherever ^MOVE is absent
+    df["move_index"] = df["move_index"].fillna(df["dgs10_vol_bps"])
+
+    # Central Bank Balance Sheets & Howell Shadow Monetary Base (Billions of USD)
     df["us_net_liq_bn"] = df["fed_assets_bn"] - df["tga_bn"] - df["rrp_bn"]
     df["ecb_usd_bn"] = df["ecb_assets_eur_bn"] * df["eur_usd"]
     df["boj_usd_bn"] = df["boj_assets_jpy_bn"] / df["jpy_per_usd"]
     df["g3_liquidity_bn"] = df["us_net_liq_bn"] + df["ecb_usd_bn"] + df["boj_usd_bn"]
+    df["shadow_monetary_base_bn"] = (
+        df["g3_liquidity_bn"] + df["foreign_custody_bn"] + df["mmf_shadow_bn"]
+    )
 
-    # Rates of change & tactical funding spread
+    # Rates of change & collateral multiplier
     df["g3_6m_roc_pct"] = df["g3_liquidity_bn"].pct_change(MOMENTUM_WEEKS) * 100.0
+    df["g3_3m_roc_pct"] = df["g3_liquidity_bn"].pct_change(INFLECTION_WEEKS) * 100.0
+    df["smb_6m_roc_pct"] = df["shadow_monetary_base_bn"].pct_change(MOMENTUM_WEEKS) * 100.0
+    df["smb_3m_roc_pct"] = df["shadow_monetary_base_bn"].pct_change(INFLECTION_WEEKS) * 100.0
     df["usd_6m_roc_pct"] = df["broad_usd"].pct_change(MOMENTUM_WEEKS) * 100.0
+    df["collateral_mult"] = 1.0 / (1.0 + df["move_index"] / 100.0)
+    df["cm_6m_roc_pct"] = df["collateral_mult"].pct_change(MOMENTUM_WEEKS) * 100.0
+    df["cm_3m_roc_pct"] = df["collateral_mult"].pct_change(INFLECTION_WEEKS) * 100.0
+    df["nfci_lev_26w_chg"] = df["nfci_leverage"] - df["nfci_leverage"].shift(MOMENTUM_WEEKS)
     df["sofr_effr_bps"] = (df["sofr_pct"] - df["effr_pct"]) * 100.0
 
-    # Pillar 1: Quantity (30% weight) — G3 Liquidity level
+    # Legacy Quantity (retained in CSV for reference only)
     df["qty_score"] = rolling_percentile_rank(
         df["g3_liquidity_bn"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
 
-    # Pillar 2: Impulse (50% weight) — G3 6M % ROC
-    df["impulse_score"] = rolling_percentile_rank(
-        df["g3_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+    # Howell Pillar 1 (40%): Shadow Monetary Base Velocity (55% 6M ROC + 45% 3M ROC)
+    s_smb6 = rolling_percentile_rank(
+        df["smb_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
+    s_smb3 = rolling_percentile_rank(
+        df["smb_3m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+    )
+    df["smb_score"] = 0.55 * s_smb6 + 0.45 * s_smb3
 
-    # Pillar 3: Stress / Financial Conditions (20% weight, inverted: higher = looser / healthier)
-    # All 3 components span full history; skipna=False prevents silent formula drift.
+    # Howell Pillar 2 (35%): Collateral Multiplier & Shadow Leverage Velocity
+    s_cm6 = rolling_percentile_rank(
+        df["cm_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+    )
+    s_cm3 = rolling_percentile_rank(
+        df["cm_3m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+    )
+    s_lev_chg = rolling_percentile_rank(
+        df["nfci_lev_26w_chg"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    )
+    df["capacity_score"] = 0.45 * s_cm6 + 0.20 * s_cm3 + 0.35 * s_lev_chg
+
+    # Howell Pillar 3 (25%): Offshore USD & Plumbing Stress Guard (inverted: higher = looser)
+    s_usd_roc = rolling_percentile_rank(
+        df["usd_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    )
+    s_move_lvl = rolling_percentile_rank(
+        df["move_index"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    )
     s_baa = rolling_percentile_rank(
         df["baa10y_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
     s_nfci = rolling_percentile_rank(
         df["nfci"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
-    s_usd_roc = rolling_percentile_rank(
-        df["usd_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    df["plumbing_score"] = (
+        0.35 * s_usd_roc + 0.25 * s_move_lvl + 0.20 * s_baa + 0.20 * s_nfci
     )
-    df["stress_score"] = pd.concat([s_baa, s_nfci, s_usd_roc], axis=1).mean(axis=1, skipna=False)
 
-    # Weighted 0-100 Composite
+    # Backwards-compatible aliases consumed by allocation_engine & regime classifier
+    df["impulse_score"] = df["smb_score"]
+    df["inflection_score"] = 0.60 * s_smb3 + 0.40 * s_cm3
+    df["stress_score"] = df["plumbing_score"]
+
+    # Howell Balance-Sheet Capacity Composite (0-100)
     df["composite"] = (
-        0.50 * df["impulse_score"]
-        + 0.30 * df["qty_score"]
-        + 0.20 * df["stress_score"]
+        0.40 * df["smb_score"]
+        + 0.35 * df["capacity_score"]
+        + 0.25 * df["plumbing_score"]
     )
 
     # Honest provisional flag strictly for actual BOJ monthly reporting lag
@@ -418,8 +664,25 @@ def build_liquidity_dataset(
     else:
         df["is_provisional"] = False
 
-    df["regime"] = df.apply(classify_regime, axis=1)
-    return df.dropna(subset=["composite"])[CSV_COLUMNS].copy()
+    # Live tactical credit alarm (missing optional series treated as False)
+    df["credit_alarm"] = (
+        (df["ccc_oas_pct"].fillna(-np.inf) >= CREDIT_ALARM_CCC_OAS_PCT)
+        | (df["sofr_effr_bps"].fillna(-np.inf) >= CREDIT_ALARM_SOFR_EFFR_BPS)
+    ).astype(bool)
+
+    valid = df.dropna(subset=["composite"]).copy()
+    if valid.empty:
+        for col in ("raw_regime", "regime", "regime_weeks", "regime_changed"):
+            valid[col] = pd.Series(dtype="object")
+        return valid[CSV_COLUMNS].copy()
+
+    valid["raw_regime"] = valid.apply(classify_regime, axis=1)
+    confirmed = classify_confirmed_regimes(valid)
+    valid["regime"] = confirmed["regime"]
+    valid["regime_weeks"] = confirmed["regime_weeks"].astype(int)
+    valid["regime_changed"] = confirmed["regime_changed"].astype(bool)
+
+    return valid[CSV_COLUMNS].copy()
 
 
 def export_csv(df: pd.DataFrame, output_path: Path = DATA_OUTPUT_PATH) -> None:
@@ -470,9 +733,9 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         vertical_spacing=0.07,
         row_heights=[0.40, 0.30, 0.30],
         subplot_titles=(
-            f"G3 Composite Liquidity Momentum (0–100) — Latest: {latest_comp:.1f}",
-            "Underlying Pillars: Impulse (50%) · Quantity (30%) · Stress Inverted (20%)",
-            "G3 Global Liquidity & Central Bank Breakdown ($ Trillions)",
+            f"Howell Balance-Sheet Capacity Composite (0–100) — Latest: {latest_comp:.1f}",
+            "Howell 3 Pillars: Shadow Monetary Base (40%) · Collateral Mult & Leverage (35%) · Plumbing (25%)",
+            "Shadow Monetary Base & Balance-Sheet Funding Pools ($ Trillions)",
         ),
     )
 
@@ -486,9 +749,9 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             x=final_df.index,
             y=final_df["composite"],
             mode="lines",
-            name="Composite — Finalized G3",
+            name="Composite — Finalized Howell",
             line=dict(color="#38bdf8", width=2.4),
-            hovertemplate="%{x|%Y-%m-%d}<br>Composite (Final G3): %{y:.1f} / 100<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Howell Composite: %{y:.1f} / 100<extra></extra>",
         ),
         row=1,
         col=1,
@@ -507,7 +770,7 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
                 name="Provisional (BOJ monthly lag)",
                 line=dict(color="#7dd3fc", width=2.2, dash="dash"),
                 marker=dict(size=5.0, color="#7dd3fc"),
-                hovertemplate="%{x|%Y-%m-%d}<br>Composite (BOJ lag): %{y:.1f} / 100<extra></extra>",
+                hovertemplate="%{x|%Y-%m-%d}<br>Howell Composite (BOJ lag): %{y:.1f} / 100<extra></extra>",
             ),
             row=1,
             col=1,
@@ -530,16 +793,16 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         col=1,
     )
 
-    # Panel 2: Three Pillar Breakdown (0-100)
+    # Panel 2: Howell Three Pillar Breakdown (0-100)
     fig.add_hline(y=50, line_width=1, line_dash="dot", line_color="#475569", row=2, col=1)
     fig.add_trace(
         go.Scatter(
             x=df.index,
-            y=df["impulse_score"],
+            y=df["smb_score"] if "smb_score" in df.columns else df["impulse_score"],
             mode="lines",
-            name="Impulse (G3 6M ROC, 50%)",
+            name="Shadow Monetary Base Velocity (40%)",
             line=dict(color="#f59e0b", width=1.9),
-            hovertemplate="%{x|%Y-%m-%d}<br>Impulse: %{y:.1f}<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>SMB Velocity: %{y:.1f}<extra></extra>",
         ),
         row=2,
         col=1,
@@ -547,11 +810,11 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Scatter(
             x=df.index,
-            y=df["qty_score"],
+            y=df["capacity_score"] if "capacity_score" in df.columns else df["inflection_score"],
             mode="lines",
-            name="Quantity (G3 Level, 30%)",
+            name="Collateral Mult & Shadow Leverage (35%)",
             line=dict(color="#60a5fa", width=1.9),
-            hovertemplate="%{x|%Y-%m-%d}<br>Quantity: %{y:.1f}<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Collateral & Lev: %{y:.1f}<extra></extra>",
         ),
         row=2,
         col=1,
@@ -559,25 +822,38 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Scatter(
             x=df.index,
-            y=df["stress_score"],
+            y=df["plumbing_score"] if "plumbing_score" in df.columns else df["stress_score"],
             mode="lines",
-            name="Stress (Inverted, 20%)",
+            name="Offshore USD & Plumbing Guard (25%)",
             line=dict(color="#10b981", width=1.9),
-            hovertemplate="%{x|%Y-%m-%d}<br>Stress (higher=looser): %{y:.1f}<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Plumbing Guard: %{y:.1f}<extra></extra>",
         ),
         row=2,
         col=1,
     )
 
-    # Panel 3: G3 Global Liquidity & Central Bank Breakdown ($T)
+    # Panel 3: Shadow Monetary Base & Balance-Sheet Funding Pools ($T)
+    if "shadow_monetary_base_bn" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["shadow_monetary_base_bn"] / 1000.0,
+                mode="lines",
+                name="Shadow Monetary Base ($T)",
+                line=dict(color="#22d3ee", width=2.3),
+                hovertemplate="%{x|%Y-%m-%d}<br>Shadow Monetary Base: $%{y:.3f}T<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
     fig.add_trace(
         go.Scatter(
             x=df.index,
             y=df["g3_liquidity_bn"] / 1000.0,
             mode="lines",
-            name="G3 Total Liquidity ($T)",
-            line=dict(color="#22d3ee", width=2.3),
-            hovertemplate="%{x|%Y-%m-%d}<br>G3 Liquidity: $%{y:.3f}T<extra></extra>",
+            name="G3 Central Banks ($T)",
+            line=dict(color="#a78bfa", width=1.9),
+            hovertemplate="%{x|%Y-%m-%d}<br>G3 Central Banks: $%{y:.3f}T<extra></extra>",
         ),
         row=3,
         col=1,
@@ -588,12 +864,41 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             y=df["us_net_liq_bn"] / 1000.0,
             mode="lines",
             name="US Net Liquidity ($T)",
-            line=dict(color="#a78bfa", width=1.8),
+            visible="legendonly",
+            line=dict(color="#818cf8", width=1.6),
             hovertemplate="%{x|%Y-%m-%d}<br>US Net Liq: $%{y:.3f}T<extra></extra>",
         ),
         row=3,
         col=1,
     )
+    if "foreign_custody_bn" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["foreign_custody_bn"] / 1000.0,
+                mode="lines",
+                name="Foreign Custody / WMTSECL1 ($T)",
+                visible="legendonly",
+                line=dict(color="#fb923c", width=1.6),
+                hovertemplate="%{x|%Y-%m-%d}<br>Foreign Custody: $%{y:.3f}T<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
+    if "mmf_shadow_bn" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["mmf_shadow_bn"] / 1000.0,
+                mode="lines",
+                name="Shadow MMF Pool / WRMFNS ($T)",
+                visible="legendonly",
+                line=dict(color="#facc15", width=1.6),
+                hovertemplate="%{x|%Y-%m-%d}<br>Shadow MMFs: $%{y:.3f}T<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
     fig.add_trace(
         go.Scatter(
             x=df.index,
@@ -616,19 +921,6 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             visible="legendonly",
             line=dict(color="#f472b6", width=1.6),
             hovertemplate="%{x|%Y-%m-%d}<br>BOJ USD: $%{y:.3f}T<extra></extra>",
-        ),
-        row=3,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["fed_assets_bn"] / 1000.0,
-            mode="lines",
-            name="Fed Assets / WALCL ($T)",
-            visible="legendonly",
-            line=dict(color="#fbbf24", width=1.5, dash="dot"),
-            hovertemplate="%{x|%Y-%m-%d}<br>WALCL: $%{y:.3f}T<extra></extra>",
         ),
         row=3,
         col=1,
@@ -690,12 +982,332 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def _render_action_and_calculator_section(allocation_bundle: Dict[str, Any]) -> tuple[str, str]:
+    """Build Section 1 HTML (Weekly Action Ticket + Deposit Split Calculator) and JS."""
+    ticket = allocation_bundle["ticket"]
+    level = ticket["action_level"]
+    if level == "alert":
+        banner_fg, banner_bg, banner_border = "#fca5a5", "rgba(239, 68, 68, 0.14)", "#ef4444"
+    elif level == "deploy":
+        banner_fg, banner_bg, banner_border = "#6ee7b7", "rgba(16, 185, 129, 0.14)", "#10b981"
+    else:
+        banner_fg, banner_bg, banner_border = "#bae6fd", "rgba(56, 189, 248, 0.12)", "#38bdf8"
+
+    credit_alarm = bool(ticket["credit_alarm"])
+    inflection_rescued = bool(ticket.get("inflection_rescued", False))
+    checked_attr = " checked" if credit_alarm else ""
+    alarm_note = ""
+    if ticket["credit_alarm_reasons"]:
+        reasons = "; ".join(html.escape(r) for r in ticket["credit_alarm_reasons"])
+        alarm_note = f'<div class="alarm-note">Active Credit Alarm triggers: {reasons}.</div>'
+    rescue_note = ""
+    if inflection_rescued:
+        rescue_note = (
+            '<div class="rescue-note">'
+            '<span class="pill pill-green">Inflection Rescue</span> '
+            '3M G3 liquidity surged &ge;70th percentile &mdash; upgraded Stress / Risk-Off to Neutral / Chop early.'
+            '</div>'
+        )
+
+    rows_html = []
+    js_assets = []
+    for asset in ticket["assets"]:
+        ticker = asset["ticker"]
+        safe_id = ticker.lower().replace("-", "_")
+        price_str = _fmt_num(asset["price"], ",.2f", prefix="$")
+        go_pct = asset.get("gmma_order_pct")
+        sp_pct = asset.get("gmma_spread_pct")
+        r13 = asset.get("roc_13w_pct")
+        r26 = asset.get("roc_26w_pct")
+        mult_pct = asset.get("trend_mult_pct")
+        tgt_pct = asset["target_weight"] * 100.0
+        active_w = asset["caution_weight"] if credit_alarm else asset["target_weight"]
+
+        tlabel = asset["trend_label"]
+        if tlabel in ("Full Bull", "Bullish"):
+            tpill_cls = "pill-green"
+        elif tlabel in ("Mixed / Turning", "Weakening"):
+            tpill_cls = "pill-amber"
+        elif tlabel == "Bearish":
+            tpill_cls = "pill-red"
+        else:
+            tpill_cls = "pill-muted"
+
+        if ticker == "SHY":
+            detail_html = f"13W: {html.escape(_fmt_num(r13, '+.1f', suffix='%'))}<div class=\"cell-sub\">26W: {html.escape(_fmt_num(r26, '+.1f', suffix='%'))}</div>"
+            scale_html = "&mdash;"
+        else:
+            go_str = _fmt_num(go_pct, ".0f", suffix="%")
+            sp_str = _fmt_num(sp_pct, "+.1f", suffix="%")
+            r13_str = _fmt_num(r13, "+.1f", suffix="%")
+            r26_str = _fmt_num(r26, "+.1f", suffix="%")
+            detail_html = (
+                f"GMMA {html.escape(go_str)} ({html.escape(sp_str)})"
+                f"<div class=\"cell-sub\">ROC 13W {html.escape(r13_str)} &middot; 26W {html.escape(r26_str)}</div>"
+            )
+            scale_html = html.escape(_fmt_num(mult_pct, ".0f", suffix="%"))
+
+        rows_html.append(
+            f"""<tr>
+              <td><strong>{html.escape(asset['label'])}</strong><div class="cell-sub">{html.escape(asset['role'])}</div></td>
+              <td><code>{html.escape(ticker)}</code></td>
+              <td class="num">{html.escape(price_str)}</td>
+              <td><span class="pill {tpill_cls}">{html.escape(tlabel)}</span></td>
+              <td class="num">{detail_html}</td>
+              <td class="num">{scale_html}</td>
+              <td class="num">{tgt_pct:.1f}%</td>
+              <td class="num highlight-cell"><span id="alloc-pct-{safe_id}">{active_w * 100.0:.1f}%</span><div class="cell-sub" id="alloc-usd-{safe_id}">${active_w * 1000.0:,.0f}</div></td>
+              <td class="note-cell">{html.escape(asset['action_note'])}</td>
+            </tr>"""
+        )
+        js_assets.append(
+            {
+                "id": safe_id,
+                "target": round(float(asset["target_weight"]), 6),
+                "caution": round(float(asset["caution_weight"]), 6),
+            }
+        )
+
+    section_html = f"""
+    <section class="panel-section">
+      <div class="section-head">
+        <div>
+          <h2>1. Weekly Allocation Action Ticket</h2>
+          <p class="section-sub">V3 Macro Liquidity + Weekly Guppy Ribbon (GMMA) + 13W/26W ROC Momentum &middot; Active Drawdown-First Allocation (10% Drift Band)</p>
+        </div>
+        <div class="calc-controls">
+          <label class="deposit-label" for="deposit-input">Weekly New Cash ($)</label>
+          <input id="deposit-input" type="number" min="0" step="50" value="1000" inputmode="decimal" />
+          <label class="toggle-label">
+            <input id="caution-toggle" type="checkbox"{checked_attr} />
+            Apply Credit Alarm extra caution
+          </label>
+        </div>
+      </div>
+
+      <div class="action-banner" style="color:{banner_fg};background:{banner_bg};border-color:{banner_border};">
+        <div class="action-headline">{html.escape(ticket['action_headline'])}</div>
+        <div class="action-body">{html.escape(ticket['action_summary'])}</div>
+        {rescue_note}
+        {alarm_note}
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Bucket</th>
+              <th>Ticker</th>
+              <th class="num">Price</th>
+              <th>Guppy + ROC Signal</th>
+              <th class="num">Trend / ROC Detail</th>
+              <th class="num">Trend Scale</th>
+              <th class="num">Target Portfolio</th>
+              <th class="num">This Week's Cash</th>
+              <th>Action Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(rows_html)}
+          </tbody>
+        </table>
+      </div>
+      <div class="calc-foot" id="calc-summary">Total allocated: $1,000 (100.0%)</div>
+    </section>
+    """
+
+    assets_json = json.dumps(js_assets).replace("</", "<\\/")
+    script_html = f"""
+    <script>
+      (function() {{
+        const ASSETS = {assets_json};
+        const input = document.getElementById("deposit-input");
+        const toggle = document.getElementById("caution-toggle");
+        const summary = document.getElementById("calc-summary");
+        if (!input || !toggle) return;
+
+        function fmtUsd(val) {{
+          return "$" + val.toLocaleString("en-US", {{ minimumFractionDigits: 0, maximumFractionDigits: 0 }});
+        }}
+
+        function update() {{
+          const raw = parseFloat(input.value);
+          const amt = (Number.isFinite(raw) && raw >= 0) ? raw : 0;
+          const useCaution = toggle.checked;
+          let sumPct = 0;
+          let sumUsd = 0;
+          ASSETS.forEach(function(a) {{
+            const w = useCaution ? a.caution : a.target;
+            const usd = amt * w;
+            sumPct += w * 100;
+            sumUsd += usd;
+            const pctEl = document.getElementById("alloc-pct-" + a.id);
+            const usdEl = document.getElementById("alloc-usd-" + a.id);
+            if (pctEl) pctEl.textContent = (w * 100).toFixed(1) + "%";
+            if (usdEl) usdEl.textContent = fmtUsd(usd);
+          }});
+          if (summary) {{
+            const modeLabel = useCaution ? "Credit-Alarm Extra Caution Split" : "Standard V3 Target Split";
+            summary.textContent = modeLabel + " · Total allocated: " + fmtUsd(sumUsd) + " (" + sumPct.toFixed(1) + "%)";
+          }}
+        }}
+
+        input.addEventListener("input", update);
+        toggle.addEventListener("change", update);
+        update();
+      }})();
+    </script>
+    """
+    return section_html, script_html
+
+
+def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
+    """Build Section 3 HTML: 10-Year Point-in-Time Backtest, Model Proof & Return Matrix."""
+    import allocation_engine as ae
+
+    bt = allocation_bundle["backtest"]
+    dyn = bt["dynamic"]
+    sta = bt["static"]
+    dca_s = bt["dca_static"]
+    dca_a = bt["dca_active"]
+    cost_bps = bt.get("cost_bps", ae.TRADING_COST_BPS)
+
+    bt_fig = ae.build_backtest_figure(bt)
+    bt_chart_html = bt_fig.to_html(
+        full_html=False,
+        include_plotlyjs=False,
+        config={"displaylogo": False, "responsive": True},
+    )
+
+    comp_rows = []
+    for idx, row in enumerate(bt.get("model_comparison", [])):
+        row_cls = ' class="winner-row"' if idx == 0 else ""
+        badge_html = ' <span class="pill pill-green">Winner</span>' if idx == 0 else ""
+        comp_rows.append(
+            f"""<tr{row_cls}>
+              <td><strong>{html.escape(row['name'])}</strong>{badge_html}</td>
+              <td class="num">{row['cagr_pct']:.1f}%</td>
+              <td class="num">{row['max_dd_pct']:.1f}%</td>
+              <td class="num"><strong>{row['calmar']:.2f}</strong></td>
+              <td class="num">{row['sharpe']:.2f}</td>
+              <td class="num">{row['sortino']:.2f}</td>
+              <td class="num">{row['ulcer_index']:.2f}</td>
+              <td class="num">{row['rebal_events']}</td>
+            </tr>"""
+        )
+
+    matrix_rows = []
+    for row in bt["regime_matrix"]:
+        cells = []
+        for ticker in ae.ASSET_TICKERS:
+            stat = row["assets"].get(ticker, {})
+            mean = stat.get("mean")
+            p10 = stat.get("p10")
+            if mean is None:
+                cells.append('<td class="num">N/A</td>')
+            else:
+                cls = "ret-pos" if mean >= 3.0 else ("ret-neg" if mean < 0.5 else "ret-flat")
+                p10_str = f"p10 {p10:+.1f}%" if p10 is not None else ""
+                cells.append(
+                    f'<td class="num {cls}"><strong>{mean:+.1f}%</strong><div class="cell-sub">{html.escape(p10_str)}</div></td>'
+                )
+        rfg, _ = _regime_colors(row["regime"])
+        matrix_rows.append(
+            f"""<tr>
+              <td><span class="regime-dot" style="background:{rfg};"></span><strong>{html.escape(row['regime'])}</strong></td>
+              <td class="num">{row['count']}</td>
+              {''.join(cells)}
+            </tr>"""
+        )
+
+    asset_headers = "".join(
+        f'<th class="num">{html.escape(ae.ASSET_CONFIG[t]["label"])}<div class="cell-sub">{html.escape(t)}</div></th>'
+        for t in ae.ASSET_TICKERS
+    )
+
+    return f"""
+    <section class="panel-section">
+      <div class="section-head">
+        <div>
+          <h2>3. 10-Year Point-in-Time Historical Proof</h2>
+          <p class="section-sub">{html.escape(bt['start_date'])} to {html.escape(bt['end_date'])} ({bt['weeks']} weeks) · Signal Wed &rarr; Execute Fri Close · net of {cost_bps:.0f} bps trading cost</p>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="card-label">V3 Liquidity + Guppy + ROC</div>
+          <div class="card-value">{dyn['cagr_pct']:.1f}% <span class="unit-sm">CAGR</span></div>
+          <div class="card-sub">Max DD: <strong>{dyn['max_dd_pct']:.1f}%</strong> &middot; Calmar: <strong>{dyn['calmar']:.2f}</strong><br>Sharpe: {dyn['sharpe']:.2f} &middot; Sortino: {dyn['sortino']:.2f} &middot; Rebalances: {dyn['rebal_events']}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Static Benchmark (10% Drift)</div>
+          <div class="card-value">{sta['cagr_pct']:.1f}% <span class="unit-sm">CAGR</span></div>
+          <div class="card-sub">Max DD: <strong>{sta['max_dd_pct']:.1f}%</strong> &middot; Calmar: <strong>{sta['calmar']:.2f}</strong><br>Sharpe: {sta['sharpe']:.2f} &middot; Sortino: {sta['sortino']:.2f} &middot; Rebalances: {sta['rebal_events']}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Active Weekly DCA ($1k/wk)</div>
+          <div class="card-value">${dca_a['ending_value']:,.0f}</div>
+          <div class="card-sub">Return: <strong>{dca_a['total_return_pct']:+.1f}%</strong> on ${dca_a['total_contributed']:,.0f}<br>Max DD: {dca_a['max_dd_pct']:.1f}% &middot; {dca_a['rebal_events']} active rebalances</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Static Weekly DCA ($1k/wk)</div>
+          <div class="card-value">${dca_s['ending_value']:,.0f}</div>
+          <div class="card-sub">Return: <strong>{dca_s['total_return_pct']:+.1f}%</strong> on ${dca_s['total_contributed']:,.0f}<br>Max DD: {dca_s['max_dd_pct']:.1f}% &middot; Always buys fixed weights</div>
+        </div>
+      </div>
+
+      <div class="chart-shell" style="margin-bottom:18px;">
+        {bt_chart_html}
+      </div>
+
+      <h3 class="sub-heading">Strategy Ablation: Why Liquidity + Guppy + ROC?</h3>
+      <div class="table-wrap" style="margin-bottom:18px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Strategy</th>
+              <th class="num">CAGR</th>
+              <th class="num">Max DD</th>
+              <th class="num">Calmar</th>
+              <th class="num">Sharpe</th>
+              <th class="num">Sortino</th>
+              <th class="num">Ulcer</th>
+              <th class="num">Rebalances</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(comp_rows)}
+          </tbody>
+        </table>
+      </div>
+
+      <h3 class="sub-heading">13-Week Forward Return Matrix by Confirmed Regime (Mean &amp; 10th-Percentile Tail)</h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Confirmed Regime</th>
+              <th class="num">Weeks</th>
+              {asset_headers}
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(matrix_rows)}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    """
+
+
 def export_html_dashboard(
     df: pd.DataFrame,
     output_path: Path = HTML_OUTPUT_PATH,
     boj_last_date: str = "N/A",
+    allocation_bundle: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Render and write the responsive dark-themed HTML dashboard."""
+    """Render and write the responsive dark-themed Allocation Cockpit HTML dashboard."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     latest = df.iloc[-1]
@@ -712,6 +1324,8 @@ def export_html_dashboard(
     )
 
     regime = str(latest["regime"])
+    regime_weeks = int(latest["regime_weeks"]) if "regime_weeks" in df.columns and pd.notna(latest["regime_weeks"]) else 1
+    credit_alarm = bool(latest["credit_alarm"]) if "credit_alarm" in df.columns and pd.notna(latest["credit_alarm"]) else False
     regime_fg, regime_bg = _regime_colors(regime)
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     prov_count = int(df["is_provisional"].sum())
@@ -727,33 +1341,53 @@ def export_html_dashboard(
     kpi_comp_1w = _fmt_num(prev_1w_comp, "+.1f")
     kpi_comp_4w = _fmt_num(prev_4w_comp, "+.1f")
 
-    kpi_imp = _fmt_num(latest["impulse_score"], ".1f")
-    kpi_qty = _fmt_num(latest["qty_score"], ".1f")
-    kpi_stress = _fmt_num(latest["stress_score"], ".1f")
+    kpi_smb_score = _fmt_num(latest.get("smb_score", latest.get("impulse_score")), ".1f")
+    kpi_cap_score = _fmt_num(latest.get("capacity_score", latest.get("inflection_score")), ".1f")
+    kpi_plumb_score = _fmt_num(latest.get("plumbing_score", latest.get("stress_score")), ".1f")
+    kpi_inf = _fmt_num(latest.get("inflection_score"), ".1f")
 
+    kpi_smb = _fmt_num(latest.get("shadow_monetary_base_bn"), ".2f", prefix="$", suffix="T", scale=1000.0)
     kpi_g3 = _fmt_num(latest["g3_liquidity_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
-    kpi_us = _fmt_num(latest["us_net_liq_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
-    kpi_ecb = _fmt_num(latest["ecb_usd_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
-    kpi_boj = _fmt_num(latest["boj_usd_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
-    kpi_g3_6m = _fmt_num(latest["g3_6m_roc_pct"], "+.2f", suffix="%")
+    kpi_cust = _fmt_num(latest.get("foreign_custody_bn"), ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_mmf = _fmt_num(latest.get("mmf_shadow_bn"), ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_smb_6m = _fmt_num(latest.get("smb_6m_roc_pct", latest.get("g3_6m_roc_pct")), "+.2f", suffix="%")
+    kpi_smb_3m = _fmt_num(latest.get("smb_3m_roc_pct", latest.get("g3_3m_roc_pct")), "+.2f", suffix="%")
 
-    kpi_walcl = _fmt_num(latest["fed_assets_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
-    kpi_tga = _fmt_num(latest["tga_bn"], ".1f", prefix="$", suffix="B")
-    kpi_rrp = _fmt_num(latest["rrp_bn"], ".1f", prefix="$", suffix="B")
-    kpi_baa = _fmt_num(latest["baa10y_pct"], ".2f", suffix="%")
+    kpi_move = _fmt_num(latest.get("move_index"), ".1f")
+    kpi_cm_6m = _fmt_num(latest.get("cm_6m_roc_pct"), "+.1f", suffix="%")
+    kpi_sofr_vol = _fmt_num(latest.get("sofr_vol_bn"), ".2f", prefix="$", suffix="T/d", scale=1000.0)
     kpi_ccc = _fmt_num(latest["ccc_oas_pct"], ".2f", suffix="%")
     kpi_sofr_effr = _fmt_num(latest["sofr_effr_bps"], "+.1f", suffix=" bps")
+
+    ccc_style = ' style="color:#fca5a5;font-weight:700;"' if (pd.notna(latest["ccc_oas_pct"]) and float(latest["ccc_oas_pct"]) >= CREDIT_ALARM_CCC_OAS_PCT) else ""
+    alarm_badge = (
+        '<span class="badge badge-alarm">CREDIT ALARM ACTIVE</span>'
+        if credit_alarm
+        else '<span class="badge badge-ok">Credit Normal</span>'
+    )
+
+    market_meta = ""
+    action_html = ""
+    action_js = ""
+    backtest_html = ""
+    if allocation_bundle is not None:
+        action_html, action_js = _render_action_and_calculator_section(allocation_bundle)
+        backtest_html = _render_backtest_section(allocation_bundle)
+        note = allocation_bundle.get("data_source_note", "")
+        if note:
+            market_meta = f" &middot; Market: {html.escape(note)}"
 
     page_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Global Liquidity Monitor (G3)</title>
+  <title>Global Liquidity &amp; Capital Allocation Cockpit</title>
   <style>
     :root {{
       --bg: #020617;
       --surface: #0f172a;
+      --surface-2: #111c32;
       --border: #1e293b;
       --text: #e2e8f0;
       --muted: #94a3b8;
@@ -776,47 +1410,143 @@ def export_html_dashboard(
       justify-content: space-between;
       align-items: center;
       gap: 14px;
-      margin-bottom: 18px;
+      margin-bottom: 20px;
       padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
     }}
     h1 {{
       margin: 0;
-      font-size: 1.5rem;
+      font-size: 1.52rem;
       font-weight: 700;
       letter-spacing: -0.02em;
     }}
-    .subtitle {{
+    h2 {{
+      margin: 0;
+      font-size: 1.12rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }}
+    .sub-heading {{
+      margin: 10px 0 10px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: #cbd5e1;
+    }}
+    .subtitle, .section-sub {{
       margin: 4px 0 0;
-      font-size: 0.86rem;
+      font-size: 0.84rem;
       color: var(--muted);
     }}
     .header-meta {{
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
     }}
     .badge {{
       display: inline-flex;
       align-items: center;
-      padding: 6px 14px;
+      padding: 5px 12px;
       border-radius: 999px;
-      font-size: 0.84rem;
+      font-size: 0.8rem;
       font-weight: 600;
       color: {regime_fg};
       background: {regime_bg};
       border: 1px solid {regime_fg};
     }}
+    .badge-alarm {{
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.2);
+      border-color: #ef4444;
+    }}
+    .badge-ok {{
+      color: #6ee7b7;
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.6);
+    }}
     .updated {{
-      font-size: 0.78rem;
+      font-size: 0.77rem;
       color: var(--muted);
+    }}
+    .panel-section {{
+      margin-bottom: 24px;
+    }}
+    .section-head {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .calc-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 13px;
+    }}
+    .deposit-label {{
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-weight: 600;
+    }}
+    #deposit-input {{
+      width: 112px;
+      padding: 6px 9px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: #020617;
+      color: #f8fafc;
+      font-size: 0.92rem;
+      font-weight: 600;
+    }}
+    .toggle-label {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      cursor: pointer;
+    }}
+    .action-banner {{
+      border: 1px solid;
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }}
+    .action-headline {{
+      font-size: 0.98rem;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }}
+    .action-body {{
+      font-size: 0.86rem;
+      color: #e2e8f0;
+      line-height: 1.48;
+    }}
+    .alarm-note {{
+      margin-top: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #fca5a5;
+    }}
+    .rescue-note {{
+      margin-top: 7px;
+      font-size: 0.8rem;
+      color: #a7f3d0;
+    }}
+    .winner-row td {{
+      background: rgba(56, 189, 248, 0.08);
     }}
     .kpi-grid {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }}
     .card {{
       background: var(--surface);
@@ -825,21 +1555,102 @@ def export_html_dashboard(
       padding: 15px 17px;
     }}
     .card-label {{
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--muted);
       margin-bottom: 7px;
     }}
     .card-value {{
-      font-size: 1.48rem;
+      font-size: 1.44rem;
       font-weight: 700;
       margin-bottom: 6px;
     }}
+    .unit-sm {{
+      font-size: 0.82rem;
+      font-weight: 500;
+      color: var(--muted);
+    }}
     .card-sub {{
-      font-size: 0.81rem;
+      font-size: 0.8rem;
       color: var(--muted);
       line-height: 1.48;
+    }}
+    .table-wrap {{
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }}
+    .data-table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }}
+    .data-table th {{
+      text-align: left;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }}
+    .data-table td {{
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }}
+    .data-table tbody tr:last-child td {{
+      border-bottom: none;
+    }}
+    .data-table th.num, .data-table td.num {{
+      text-align: right;
+      white-space: nowrap;
+    }}
+    .cell-sub {{
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }}
+    .note-cell {{
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      min-width: 190px;
+    }}
+    .highlight-cell {{
+      color: #38bdf8;
+      font-weight: 700;
+    }}
+    .pill {{
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .pill-green {{ color: #6ee7b7; background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(16, 185, 129, 0.5); }}
+    .pill-red {{ color: #fca5a5; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.5); }}
+    .pill-amber {{ color: #fcd34d; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.5); }}
+    .pill-muted {{ color: #cbd5e1; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.4); }}
+    .regime-dot {{
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      margin-right: 7px;
+    }}
+    .ret-pos {{ color: #6ee7b7; }}
+    .ret-neg {{ color: #fca5a5; }}
+    .ret-flat {{ color: #e2e8f0; }}
+    .calc-foot {{
+      margin-top: 8px;
+      font-size: 0.79rem;
+      color: var(--muted);
+      text-align: right;
     }}
     .chart-shell {{
       background: var(--surface);
@@ -848,24 +1659,26 @@ def export_html_dashboard(
       padding: 6px;
       overflow: hidden;
     }}
-    footer {{
-      margin-top: 16px;
-      font-size: 0.79rem;
-      color: var(--muted);
-      line-height: 1.55;
-      border-top: 1px solid var(--border);
-      padding-top: 12px;
-    }}
-    footer code {{
+    code {{
       background: #1e293b;
       color: #cbd5e1;
       padding: 1px 5px;
       border-radius: 4px;
+      font-size: 0.79rem;
     }}
-    @media (max-width: 600px) {{
+    footer {{
+      margin-top: 20px;
+      font-size: 0.79rem;
+      color: var(--muted);
+      line-height: 1.58;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }}
+    @media (max-width: 640px) {{
       body {{ padding: 12px; }}
       h1 {{ font-size: 1.25rem; }}
-      .card-value {{ font-size: 1.3rem; }}
+      .card-value {{ font-size: 1.26rem; }}
+      .calc-foot {{ text-align: left; }}
     }}
   </style>
 </head>
@@ -873,57 +1686,76 @@ def export_html_dashboard(
   <div class="container">
     <header>
       <div>
-        <h1>Global Liquidity Monitor (G3)</h1>
-        <p class="subtitle">Fed Net Liquidity + ECB + BOJ (USD) · 3-Pillar 0–100 Composite · Full-History FRED Series</p>
+        <h1>Global Liquidity &amp; Capital Allocation Cockpit</h1>
+        <p class="subtitle">Howell Balance-Sheet Capacity (Shadow Monetary Base &times; Collateral Multiplier) + Weekly Guppy/ROC &middot; Point-in-Time Proof</p>
       </div>
       <div class="header-meta">
-        <span class="badge">{html.escape(regime)}</span>
-        <span class="updated">H.4.1: {html.escape(latest_date)} &middot; BOJ: {html.escape(boj_last_date)} &middot; Updated {html.escape(updated_utc)}</span>
+        <span class="badge">{html.escape(regime)} &middot; Wk {regime_weeks}</span>
+        {alarm_badge}
+        <span class="updated">H.4.1: {html.escape(latest_date)} &middot; BOJ: {html.escape(boj_last_date)}{market_meta} &middot; Updated {html.escape(updated_utc)}</span>
       </div>
     </header>
 
-    <section class="kpi-grid">
-      <div class="card">
-        <div class="card-label">Composite Score</div>
-        <div class="card-value">{html.escape(kpi_comp)}</div>
-        <div class="card-sub">1W Delta: {html.escape(kpi_comp_1w)} pts &middot; 4W Delta: {html.escape(kpi_comp_4w)} pts</div>
+    {action_html}
+
+    <section class="panel-section">
+      <div class="section-head">
+        <div>
+          <h2>2. Howell Balance-Sheet Capacity Monitor (V4)</h2>
+          <p class="section-sub">Shadow Monetary Base Velocity (40%) &middot; Collateral Mult &amp; Shadow Leverage (35%) &middot; Offshore USD &amp; Plumbing (25%) &middot; 2W confirmation</p>
+        </div>
       </div>
-      <div class="card">
-        <div class="card-label">Pillar Scores (0–100)</div>
-        <div class="card-value">{html.escape(kpi_imp)} <span style="font-size:0.82rem;font-weight:500;color:#94a3b8;">Impulse</span></div>
-        <div class="card-sub">Impulse (50%): {html.escape(kpi_imp)} &middot; Qty (30%): {html.escape(kpi_qty)} &middot; Stress (20%): {html.escape(kpi_stress)}</div>
+
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="card-label">Howell Capacity Composite</div>
+          <div class="card-value">{html.escape(kpi_comp)}</div>
+          <div class="card-sub">1W Delta: {html.escape(kpi_comp_1w)} pts &middot; 4W Delta: {html.escape(kpi_comp_4w)} pts<br>Confirmed Regime: Week {regime_weeks}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Howell 3 Pillars (0–100)</div>
+          <div class="card-value">{html.escape(kpi_smb_score)} <span class="unit-sm">SMB Vel</span></div>
+          <div class="card-sub">SMB (40%): {html.escape(kpi_smb_score)} &middot; Collateral &amp; Lev (35%): {html.escape(kpi_cap_score)}<br>Plumbing (25%): {html.escape(kpi_plumb_score)} &middot; 3M Inflection: {html.escape(kpi_inf)}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Shadow Monetary Base</div>
+          <div class="card-value">{html.escape(kpi_smb)}</div>
+          <div class="card-sub">G3 CBs: {html.escape(kpi_g3)} &middot; Custody: {html.escape(kpi_cust)} &middot; MMFs: {html.escape(kpi_mmf)}<br>6M ROC: {html.escape(kpi_smb_6m)} &middot; 3M ROC: {html.escape(kpi_smb_3m)}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Collateral &amp; Repo Plumbing</div>
+          <div class="card-value">{html.escape(kpi_move)} <span class="unit-sm">^MOVE</span></div>
+          <div class="card-sub">CM 6M ROC: {html.escape(kpi_cm_6m)} &middot; Repo Vol*: {html.escape(kpi_sofr_vol)}<br><span{ccc_style}>CCC OAS*: {html.escape(kpi_ccc)}</span> &middot; SOFR&minus;EFFR*: {html.escape(kpi_sofr_effr)}</div>
+        </div>
       </div>
-      <div class="card">
-        <div class="card-label">G3 Global Liquidity</div>
-        <div class="card-value">{html.escape(kpi_g3)}</div>
-        <div class="card-sub">US: {html.escape(kpi_us)} &middot; ECB: {html.escape(kpi_ecb)} &middot; BOJ: {html.escape(kpi_boj)}<br>G3 6M ROC: {html.escape(kpi_g3_6m)}</div>
-      </div>
-      <div class="card">
-        <div class="card-label">US Plumbing &amp; Tactical Watch</div>
-        <div class="card-value">{html.escape(kpi_walcl)} <span style="font-size:0.82rem;font-weight:500;color:#94a3b8;">WALCL</span></div>
-        <div class="card-sub">TGA (Wed): {html.escape(kpi_tga)} &middot; RRP: {html.escape(kpi_rrp)}<br>Baa10Y: {html.escape(kpi_baa)} &middot; CCC OAS*: {html.escape(kpi_ccc)} &middot; SOFR&minus;EFFR*: {html.escape(kpi_sofr_effr)}</div>
+
+      <div class="chart-shell">
+        {chart_html}
       </div>
     </section>
 
-    <section class="chart-shell">
-      {chart_html}
-    </section>
+    {backtest_html}
 
     <footer>
-      <strong>Formula &amp; Methodology:</strong>
-      <code>G3 Liquidity = US Net Liq + ECB USD + BOJ USD</code> (Billions of USD), where
-      <code>US Net Liq = WALCL/1000 &minus; WDTGAL/1000 &minus; RRPONTSYD</code> (point-in-time Wednesday levels),
-      <code>ECB USD = (ECBASSETSW/1000) &times; DEXUSEU</code>, and
-      <code>BOJ USD = (JPNASSETS/10) &divide; DEXJPUS</code>.
-      Each pillar uses a consistent <code>252W</code> rolling percentile rank (0–100) across full history:
-      <strong>Impulse (50%)</strong> = G3 26W % ROC;
-      <strong>Quantity (30%)</strong> = G3 Liquidity level;
-      <strong>Stress (20%, inverted)</strong> = equal-weight mean of inverted <code>BAA10Y</code>, <code>NFCI</code>, and <code>DTWEXBGS</code> 26W ROC (all 3 required; zero formula drift).
-      Dashed trailing line marks the <code>{prov_count}</code> most recent week(s) carried forward past the latest monthly BOJ release (<code>{html.escape(boj_last_date)}</code>).
-      Regime rules: <em>Stress / Risk-Off</em> when Stress &lt; 12, or (Stress &lt; 20 &amp; Composite &lt; 50); <em>Expansion (Risk-On)</em> when Composite &ge; 60; <em>Contraction (Headwind)</em> when Composite &lt; 40; otherwise <em>Neutral / Chop</em>.
-      *Tactical watch series (<code>BAMLH0A3HYC</code>, <code>SOFR&minus;DFF</code>) are shown for context only and excluded from the 10-year score.
+      <strong>Methodology &amp; Formulas (Howell Balance-Sheet Capacity V4):</strong>
+      <code>Shadow Monetary Base (SMB) = G3 Central Banks + Foreign Custody (WMTSECL1/1000) + Shadow MMF Pool (WRMFNS)</code> (Billions USD), where
+      <code>G3 = (WALCL/1000 &minus; WDTGAL/1000 &minus; RRPONTSYD) + (ECBASSETSW/1000 &times; DEXUSEU) + (JPNASSETS/10 &divide; DEXJPUS)</code>.
+      <strong>Collateral Multiplier</strong> = <code>1 / (1 + ^MOVE/100)</code> (falls back to 20D trading-day realized <code>DGS10</code> vol if Yahoo <code>^MOVE</code> is unavailable).
+      Composite weights (252W rolling percentiles):
+      <strong>SMB Velocity (40%)</strong> = 55% 6M ROC + 45% 3M ROC;
+      <strong>Collateral &amp; Leverage (35%)</strong> = 45% CM 6M ROC + 20% CM 3M ROC + 35% inverted <code>NFCILEVERAGE</code> 26W change;
+      <strong>Offshore USD &amp; Plumbing (25%, inverted)</strong> = 35% <code>DTWEXBGS</code> 6M ROC + 25% <code>^MOVE</code> level + 20% <code>BAA10Y</code> + 20% <code>NFCI</code>.
+      <strong>Hysteresis Confirmation:</strong> Regimes require 2 consecutive weeks to switch (deadbands: Expansion hold &ge;55, Contraction hold &lt;45, Stress hold &lt;25), except acute Stress (<code>plumbing &lt; 12</code>), which triggers immediately.
+      Dashed trailing line marks the <code>{prov_count}</code> most recent week(s) past the latest monthly BOJ release (<code>{html.escape(boj_last_date)}</code>).
+      *<strong>Tactical Watch / Credit Alarm:</strong> <code>SOFRVOL</code> displays daily Treasury repo volume; Credit Alarm fires when <code>BAMLH0A3HYC &ge; 10.0%</code> or <code>SOFR&minus;DFF &ge; +15 bps</code> without distorting the 10-year composite.
+      <strong>Point-in-Time Execution (V3):</strong> Macro and technical signals observed on H.4.1 Wednesdays (released Thu 4:30pm ET) execute at Friday closes (Wed + 2 days), net of 10 bps one-way trading cost per unit of turnover.
+      Each risky bucket is scaled continuously by <code>0.5 &times; GMMA Order + 0.5 &times; ROC(13W/26W) Score</code>, where <strong>Weekly GMMA</strong> is the 12-EMA ribbon (short 3/5/8/10/12/15W, long 30/35/40/45/50/60W) and <strong>ROC Score</strong> averages whether 13W and 26W returns are positive.
+      <strong>3M Inflection Rescue</strong> upgrades Stress / Risk-Off to Neutral / Chop when blended 3M SMB/CM inflection reaches the &ge;70th percentile.
+      <strong>Leader Rotation</strong> recycles 50% of broken-asset cash into the top-2 full-bull volatility-adjusted momentum leaders (capped at +15% per asset) only during Expansion/Neutral when Credit Alarm is inactive.
+      Active portfolio rebalancing uses a 10% L1/2 drift tolerance. Historical backtest results are hypothetical research outputs — not personalized financial or tax advice.
     </footer>
   </div>
+  {action_js}
 </body>
 </html>
 """
@@ -948,26 +1780,69 @@ def main() -> None:
                 else:
                     raise
 
-    df = build_liquidity_dataset(raw_series, check_freshness=True)
-    boj_last_date = raw_series["JPNASSETS"].index.max().strftime("%Y-%m-%d")
+    import allocation_engine as ae
 
+    print("Fetching ^MOVE bond volatility index from Yahoo Finance...")
+    move_series, move_note = ae.fetch_move_series()
+    print(f"  ^MOVE          {move_note}")
+
+    df = build_liquidity_dataset(raw_series, check_freshness=True, move_series=move_series)
+    boj_last_date = raw_series["JPNASSETS"].index.max().strftime("%Y-%m-%d")
     export_csv(df, DATA_OUTPUT_PATH)
-    export_html_dashboard(df, HTML_OUTPUT_PATH, boj_last_date=boj_last_date)
+
+    allocation_bundle: Optional[Dict[str, Any]] = None
+    try:
+        print(f"Fetching {len(ae.ASSET_TICKERS)} market series from Yahoo Finance...")
+        prices_df, data_source_note = ae.fetch_market_prices()
+        print(f"  Market data    {data_source_note}")
+        alloc_data = ae.compute_allocation_data(df, prices_df)
+        backtest = ae.run_point_in_time_backtest(df, alloc_data)
+        ticket = ae.build_weekly_action_ticket(df, alloc_data, data_source_note=data_source_note)
+        ae.export_allocation_history(df, alloc_data, backtest, ae.ALLOCATION_HISTORY_PATH)
+        allocation_bundle = {
+            "ticket": ticket,
+            "backtest": backtest,
+            "data_source_note": f"{data_source_note} · {move_note}",
+        }
+    except Exception as exc:
+        print(f"  WARNING: Allocation engine skipped ({exc})")
+
+    export_html_dashboard(
+        df,
+        HTML_OUTPUT_PATH,
+        boj_last_date=boj_last_date,
+        allocation_bundle=allocation_bundle,
+    )
 
     latest = df.iloc[-1]
     latest_date = df.index[-1].strftime("%Y-%m-%d")
+    alarm_str = "ACTIVE" if bool(latest["credit_alarm"]) else "Normal"
     print(
         f"\nDone! H.4.1: {latest_date} | BOJ: {boj_last_date} | "
-        f"Composite: {latest['composite']:.1f}/100 ({latest['regime']}) | "
-        f"Impulse: {latest['impulse_score']:.1f} | Qty: {latest['qty_score']:.1f} | "
-        f"Stress: {latest['stress_score']:.1f} | "
-        f"G3 Liq: ${latest['g3_liquidity_bn'] / 1000.0:.2f}T "
-        f"(US ${latest['us_net_liq_bn'] / 1000.0:.2f}T + "
-        f"ECB ${latest['ecb_usd_bn'] / 1000.0:.2f}T + "
-        f"BOJ ${latest['boj_usd_bn'] / 1000.0:.2f}T)"
+        f"Howell Composite: {latest['composite']:.1f}/100 ({latest['regime']}, Wk {int(latest['regime_weeks'])}) | "
+        f"Credit Alarm: {alarm_str}\n"
+        f"  Pillars : SMB Vel {latest['smb_score']:.1f} | Collateral & Lev {latest['capacity_score']:.1f} | "
+        f"Plumbing {latest['plumbing_score']:.1f} | "
+        f"SMB ${latest['shadow_monetary_base_bn'] / 1000.0:.2f}T | MOVE {latest['move_index']:.1f}"
     )
-    print(f"  CSV : {DATA_OUTPUT_PATH}")
-    print(f"  HTML: {HTML_OUTPUT_PATH}")
+    if allocation_bundle is not None:
+        t = allocation_bundle["ticket"]
+        use_caution = bool(t["credit_alarm"])
+        split_str = " | ".join(
+            f"{a['ticker']} {(a['caution_weight'] if use_caution else a['target_weight']) * 100.0:.0f}%"
+            for a in t["assets"]
+        )
+        print(f"  Action  : {t['action_status']}")
+        print(f"  Split   : {split_str} ({'caution' if use_caution else 'standard'})")
+        bt = allocation_bundle["backtest"]
+        print(
+            f"  Backtest: V3 Guppy+ROC {bt['dynamic']['cagr_pct']:.1f}% CAGR / {bt['dynamic']['max_dd_pct']:.1f}% MaxDD "
+            f"(Calmar {bt['dynamic']['calmar']:.2f}) vs Static {bt['static']['cagr_pct']:.1f}% / "
+            f"{bt['static']['max_dd_pct']:.1f}% (Calmar {bt['static']['calmar']:.2f})"
+        )
+        print(f"  AllocCSV: {ae.ALLOCATION_HISTORY_PATH}")
+    print(f"  CSV     : {DATA_OUTPUT_PATH}")
+    print(f"  HTML    : {HTML_OUTPUT_PATH}")
 
 
 if __name__ == "__main__":
