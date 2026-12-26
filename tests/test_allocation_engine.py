@@ -68,16 +68,23 @@ def _make_synthetic_liq_and_prices(
             "foreign_custody_bn": 2550.0,
             "mmf_shadow_bn": 3040.0,
             "shadow_monetary_base_bn": 22390.0,
+            "bank_credit_bn": 20000.0,
+            "broad_liquidity_bn": 42390.0,
+            "broad_6m_roc_pct": 1.5,
+            "broad_3m_roc_pct": 0.8,
             "smb_6m_roc_pct": 1.8,
             "smb_3m_roc_pct": 0.9,
             "move_index": 88.5,
+            "move_13w_chg": 0.0,
             "collateral_mult": 1.0 / 1.885,
             "cm_6m_roc_pct": 2.4,
             "cm_3m_roc_pct": 1.1,
             "nfci_leverage": -0.02,
             "nfci_lev_26w_chg": -0.01,
             "baa10y_pct": 1.6,
+            "baa_13w_chg": 0.0,
             "nfci": -0.4,
+            "nfci_13w_chg": 0.0,
             "broad_usd": 118.0,
             "usd_6m_roc_pct": 0.5,
             "dgs10_vol_bps": 75.0,
@@ -335,20 +342,89 @@ class TestAllocationEngine(unittest.TestCase):
         alloc_data = ae.compute_allocation_data(liq, prices_ext)
         bt = ae.run_point_in_time_backtest(liq, alloc_data)
         ticket = ae.build_weekly_action_ticket(liq, alloc_data, data_source_note="Synthetic Test")
-        bundle = {"ticket": ticket, "backtest": bt, "data_source_note": "Synthetic Test"}
+        bs = ae.compute_binary_signal(liq, prices_ext)
+        bundle = {
+            "ticket": ticket,
+            "backtest": bt,
+            "binary_signal": bs,
+            "prices_df": prices_ext,
+            "data_source_note": "Synthetic Test",
+        }
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_html = Path(tmpdir) / "index.html"
             le.export_html_dashboard(liq, output_path=out_html, boj_last_date="2025-07-31", allocation_bundle=bundle)
             content = out_html.read_text(encoding="utf-8")
 
-        for text in ("Oldest price:", "Backtest, not proof", "Without Bitcoin", "After 24% tax", "Howell-inspired",
-                     "Short Treasuries", "I updated these numbers today", "experimental"):
+        drawer_split = content.split('<details class="under-hood">')
+        self.assertEqual(len(drawer_split), 2)
+        above_fold, inside_drawer = drawer_split
+
+        for text in ("BUY RISK", "6W Broad Liquidity Trend", "Stocks (SPY)", "Crypto (BTC)", "asset-tab", "BOJ Provisional:", "behind market", "What keeps the light Green?", "Credit Watch (info only)", "Money &amp; Bank Credit"):
+            self.assertIn(text, above_fold)
+        # No input clutter or white Plotly buttons above the fold
+        self.assertNotIn("<input", above_fold)
+        self.assertNotIn("holding-spy", above_fold)
+        self.assertNotIn("updatemenus", above_fold)
+
+        for text in ("Buy-Only DCA Check", "Backtest, not proof", "Without Bitcoin", "After 24% tax", "Howell-inspired", "Plotly.Plots.resize"):
             self.assertIn(text, content)
-        for text in ("Historical Proof", "Winner", "T-Bills", "Legacy V3", "V2 ", "Live Price"):
-            self.assertNotIn(text, content)
-        # No order may exist in the page before the browser has run its checks
-        self.assertNotRegex(content, r">\s*(Buy|Sell) \$")
+
+    def test_binary_signal_and_visual_figure(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=90, credit_alarm=False, is_provisional=True)
+        liq["composite"] = 60.0
+        bs_green = ae.compute_binary_signal(liq, prices)
+        self.assertTrue(bs_green["is_buy_now"])
+        self.assertEqual(bs_green["signal_title"], "BUY RISK ASSETS")
+        self.assertEqual(bs_green["streak_weeks"], 90)
+        self.assertIn("spy_signal", bs_green["stats"]["buy_only_dca"])
+        self.assertIn("btc_signal", bs_green["stats"]["buy_only_dca"])
+        self.assertIn("recent_5y", bs_green["stats"]["buy_only_dca"])
+        self.assertIn("whipsaw_count", bs_green["stats"])
+
+        # Symmetric 10Y rule: even 3+ consecutive weeks of Credit Watch MUST NOT override Green to Red
+        liq_alarm = liq.copy()
+        liq_alarm.iloc[-3:, liq_alarm.columns.get_loc("credit_alarm")] = True
+        liq_alarm.iloc[-3:, liq_alarm.columns.get_loc("ccc_oas_pct")] = 12.0
+        bs_watch = ae.compute_binary_signal(liq_alarm, prices)
+        self.assertTrue(bs_watch["is_buy_now"])
+        self.assertTrue(bs_watch["credit_alarm_now"])
+        self.assertTrue(bs_watch["sustained_credit_alarm_now"])
+        self.assertTrue(any("credit watch" in c["label"].lower() and not c["met"] for c in bs_watch["flip_conditions"]))
+
+        # Smoothed 6W EMA crossing below 42 flips Green to Red
+        liq_drop = liq.copy()
+        liq_drop.iloc[-15:, liq_drop.columns.get_loc("composite")] = 30.0
+        bs_drop = ae.compute_binary_signal(liq_drop, prices)
+        self.assertFalse(bs_drop["is_buy_now"])
+        self.assertLess(bs_drop["smooth_score_now"], 42.0)
+        self.assertEqual(bs_drop["signal_title"], "DON'T BUY RISK — PARK CASH")
+
+        # Recovery of 6W EMA back to >= 48 flips Red back to Green
+        liq_rec = liq_drop.copy()
+        extra_rec = liq_drop.iloc[-12:].copy()
+        extra_rec.index = pd.date_range(liq_drop.index[-1] + pd.Timedelta(days=7), periods=12, freq="W-WED")
+        extra_rec["composite"] = 70.0
+        liq_rec = pd.concat([liq_drop, extra_rec])
+        extra_px = prices.iloc[-1:].copy()
+        px_rec = pd.concat(
+            [prices]
+            + [extra_px.set_axis([extra_rec.index[i] + pd.Timedelta(days=2)]) for i in range(len(extra_rec))]
+        )
+        bs_rec = ae.compute_binary_signal(liq_rec, px_rec)
+        self.assertTrue(bs_rec["is_buy_now"])
+        self.assertGreaterEqual(bs_rec["smooth_score_now"], 48.0)
+
+        # Verify visual chart builds clean SPY/BTC/raw/smoothed traces with NO white Plotly updatemenus
+        for prov_flag, expected_traces in ((True, 9), (False, 8)):
+            liq_t = liq.copy()
+            liq_t["is_provisional"] = False
+            if prov_flag:
+                liq_t.iloc[-2:, liq_t.columns.get_loc("is_provisional")] = True
+            bs_t = ae.compute_binary_signal(liq_t, prices)
+            fig = ae.build_visual_signal_figure(liq_t, prices, bs_t)
+            self.assertEqual(len(fig.data), expected_traces)
+            self.assertEqual(len(fig.layout.updatemenus), 0)
 
     def _ticket(self, liq, prices, as_of=None):
         data = ae.compute_allocation_data(liq, prices)

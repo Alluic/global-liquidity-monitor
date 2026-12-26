@@ -26,6 +26,7 @@ def _make_synthetic_raw(n_weeks: int = 120) -> dict[str, pd.Series]:
         "DEXJPUS": pd.Series(150.0, index=dates),                           # JPY per USD
         "WMTSECL1": pd.Series(2_500_000.0 + t * 500.0, index=dates),        # Millions USD
         "WRMFNS": pd.Series(3_000.0 + t * 2.0, index=dates),                # Billions USD
+        "TOTBKCR": pd.Series(20_000.0 + t * 15.0, index=dates),             # Billions USD
         "NFCILEVERAGE": pd.Series(-0.05 + 0.04 * np.sin(t / 7.0), index=dates),
         "BAA10Y": pd.Series(1.5 + 0.3 * np.sin(t / 6.0), index=dates),
         "NFCI": pd.Series(-0.4 + 0.1 * np.cos(t / 6.0), index=dates),
@@ -62,6 +63,7 @@ class TestLiquidityEngine(unittest.TestCase):
         t = np.arange(len(dates), dtype=float)
         raw["JPNASSETS"] = pd.Series(6_000_000.0 + t * 50_000.0, index=dates)
         raw["WRMFNS"] = pd.Series(2_500.0 + t * 25.0, index=dates)
+        raw["TOTBKCR"] = pd.Series(19_000.0 + t * 50.0, index=dates)
         raw["DTWEXBGS"] = pd.Series(100.0 + t * 0.5, index=dates)
 
         df_nolag = le.build_liquidity_dataset(raw, check_freshness=True, apply_publication_lags=False)
@@ -69,6 +71,7 @@ class TestLiquidityEngine(unittest.TestCase):
 
         self.assertLess(float(df_lag["boj_usd_bn"].iloc[-1]), float(df_nolag["boj_usd_bn"].iloc[-1]))
         self.assertLess(float(df_lag["mmf_shadow_bn"].iloc[-1]), float(df_nolag["mmf_shadow_bn"].iloc[-1]))
+        self.assertLess(float(df_lag["bank_credit_bn"].iloc[-1]), float(df_nolag["bank_credit_bn"].iloc[-1]))
         self.assertLess(float(df_lag["broad_usd"].iloc[-1]), float(df_nolag["broad_usd"].iloc[-1]))
 
     def test_howell_composite_weights_and_no_move_splicing(self) -> None:
@@ -79,14 +82,19 @@ class TestLiquidityEngine(unittest.TestCase):
         df_mv = le.build_liquidity_dataset(raw, check_freshness=True, move_series=move_s)
         row = df_mv.iloc[-1]
         expected_smb = row["g3_liquidity_bn"] + row["foreign_custody_bn"] + row["mmf_shadow_bn"]
+        expected_broad = expected_smb + row["bank_credit_bn"]
         expected_cm = 1.0 / (1.0 + row["move_index"] / 100.0)
         expected_comp = (
-            0.40 * row["smb_score"]
-            + 0.35 * row["capacity_score"]
+            0.45 * row["smb_score"]
+            + 0.30 * row["capacity_score"]
             + 0.25 * row["plumbing_score"]
         )
         self.assertEqual(df_mv.attrs.get("move_source"), "^MOVE")
         self.assertAlmostEqual(row["shadow_monetary_base_bn"], expected_smb, places=2)
+        self.assertAlmostEqual(row["broad_liquidity_bn"], expected_broad, places=2)
+        self.assertTrue(np.isfinite(row["baa_13w_chg"]))
+        self.assertTrue(np.isfinite(row["nfci_13w_chg"]))
+        self.assertTrue(np.isfinite(row["move_13w_chg"]))
         self.assertAlmostEqual(row["collateral_mult"], expected_cm, places=6)
         self.assertAlmostEqual(row["composite"], expected_comp, places=6)
         self.assertAlmostEqual(row["move_index"], float(move_s.iloc[-1]), places=4)
@@ -122,7 +130,7 @@ class TestLiquidityEngine(unittest.TestCase):
         self.assertAlmostEqual(inv.iloc[4], 0.0, places=4)
 
     def test_stress_score_no_silent_drift_when_component_missing(self) -> None:
-        for sid in ("NFCI", "DGS10", "NFCILEVERAGE", "WRMFNS"):
+        for sid in ("NFCI", "DGS10", "NFCILEVERAGE", "WRMFNS", "TOTBKCR"):
             raw_miss = _make_synthetic_raw(n_weeks=100)
             raw_miss[sid] = raw_miss[sid].iloc[-10:]
             self.assertTrue(
@@ -230,7 +238,7 @@ class TestLiquidityEngine(unittest.TestCase):
             le.validate_freshness(raw_mmf_stale)
         self.assertIn("WRMFNS", str(ctx3.exception))
 
-        for sid in ("WMTSECL1", "NFCILEVERAGE"):
+        for sid in ("WMTSECL1", "NFCILEVERAGE", "TOTBKCR"):
             raw_stale = _make_synthetic_raw(n_weeks=40)
             raw_stale[sid] = raw_stale[sid].iloc[:-5]
             with self.assertRaises(RuntimeError) as ctx_w:

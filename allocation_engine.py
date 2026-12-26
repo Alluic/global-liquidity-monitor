@@ -1444,3 +1444,580 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
         ann.font.color = "#cbd5e1"
 
     return fig
+
+
+def _simulate_buy_only_dca(
+    risk_px: pd.Series,
+    cash_px: pd.Series,
+    is_buy: pd.Series,
+    weekly_amount: float = WEEKLY_DCA_AMOUNT,
+) -> Dict[str, Any]:
+    """Simulate buy-only (never-sell) weekly DCA: park in SHY on Red, deploy all parked cash on Green."""
+    risk_sh = 0.0
+    cash_sh = 0.0
+    contrib = 0.0
+    vals: List[float] = []
+    for i in range(len(risk_px)):
+        contrib += weekly_amount
+        rp = float(risk_px.iloc[i])
+        cp = float(cash_px.iloc[i])
+        if bool(is_buy.iloc[i]):
+            deploy = weekly_amount + cash_sh * cp
+            cash_sh = 0.0
+            risk_sh += deploy / rp
+        else:
+            cash_sh += weekly_amount / cp
+        vals.append(risk_sh * rp + cash_sh * cp)
+    s = pd.Series(vals, index=risk_px.index, dtype="float64")
+    max_dd_pct = float((s / s.cummax() - 1.0).min() * 100.0) if not s.empty else 0.0
+    total_return_pct = ((float(s.iloc[-1]) / contrib) - 1.0) * 100.0 if contrib > 0.0 else 0.0
+    return {
+        "ending_value": round(float(s.iloc[-1]), 0),
+        "total_contributed": round(contrib, 0),
+        "total_return_pct": round(total_return_pct, 1),
+        "max_dd_pct": round(max_dd_pct, 1),
+    }
+
+
+def _binary_spans(
+    is_buy: pd.Series,
+    end_extend: Optional[pd.Timestamp] = None,
+) -> List[Tuple[pd.Timestamp, pd.Timestamp, bool]]:
+    """Collapse consecutive boolean signal dates into (start, end, is_buy) spans."""
+    spans: List[Tuple[pd.Timestamp, pd.Timestamp, bool]] = []
+    if is_buy.empty:
+        return spans
+    cur = bool(is_buy.iloc[0])
+    start_dt = is_buy.index[0]
+    for dt, val in is_buy.iloc[1:].items():
+        b = bool(val)
+        if b != cur:
+            spans.append((start_dt, dt, cur))
+            cur = b
+            start_dt = dt
+    last_dt = is_buy.index[-1]
+    if end_extend is not None and end_extend > last_dt:
+        final_end = end_extend
+    else:
+        final_end = last_dt + pd.Timedelta(days=7)
+    spans.append((start_dt, final_end, cur))
+    return spans
+
+
+SIGNAL_EMA_WEEKS = 6
+SIGNAL_BUY_THRESHOLD = 48.0
+SIGNAL_PAUSE_THRESHOLD = 42.0
+CREDIT_ALARM_SUSTAINED_WEEKS = 3
+
+
+def compute_binary_signal(
+    liq_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+) -> Dict[str, Any]:
+    """Compute the symmetric 10-year buy-only binary signal: BUY RISK vs DON'T BUY (PARK CASH).
+
+    Uses ONLY the symmetric 10-year 6-week EMA of the Broad Liquidity Score so historical
+    backtests and live signals obey the exact same rule:
+      - Enters BUY RISK (Green) at >= 48, pauses (Red) below < 42.
+      - Tactical Credit Stress (`CCC >= 10%` or `SOFR-EFFR >= +15 bps`) is reported as an
+        informational Credit Watch only and does NOT override the Green/Red signal.
+    """
+    dates = liq_df.index.sort_values()
+    comp_s = liq_df.loc[dates, "composite"].astype(float)
+    smooth_s = comp_s.ewm(span=SIGNAL_EMA_WEEKS, adjust=False).mean()
+    smooth_s.name = "smooth_score"
+
+    has_alarm = "credit_alarm" in liq_df.columns
+    alarm_s = (
+        liq_df.loc[dates, "credit_alarm"].fillna(False).astype(bool)
+        if has_alarm
+        else pd.Series(False, index=dates, dtype=bool)
+    )
+    sustained_alarm_s = (
+        alarm_s.rolling(CREDIT_ALARM_SUSTAINED_WEEKS, min_periods=CREDIT_ALARM_SUSTAINED_WEEKS)
+        .min()
+        .fillna(0)
+        .astype(bool)
+    )
+    sustained_alarm_s.name = "sustained_credit_alarm"
+
+    states: List[bool] = []
+    cur_state = bool(pd.notna(smooth_s.iloc[0]) and float(smooth_s.iloc[0]) >= SIGNAL_BUY_THRESHOLD)
+    for dt in dates:
+        v = smooth_s.loc[dt]
+        if pd.notna(v):
+            vf = float(v)
+            if cur_state and vf < SIGNAL_PAUSE_THRESHOLD:
+                cur_state = False
+            elif (not cur_state) and vf >= SIGNAL_BUY_THRESHOLD:
+                cur_state = True
+        states.append(cur_state)
+
+    is_buy_series = pd.Series(states, index=dates, dtype=bool, name="is_buy")
+    is_buy_now = bool(is_buy_series.iloc[-1])
+
+    streak_weeks = 0
+    streak_start_dt = dates[-1]
+    for dt in reversed(dates):
+        if bool(is_buy_series.loc[dt]) == is_buy_now:
+            streak_weeks += 1
+            streak_start_dt = dt
+        else:
+            break
+    streak_start_date = streak_start_dt.strftime("%Y-%m-%d")
+
+    latest = liq_df.loc[dates[-1]]
+    comp = float(comp_s.iloc[-1]) if pd.notna(comp_s.iloc[-1]) else np.nan
+    smooth_now = float(smooth_s.iloc[-1]) if pd.notna(smooth_s.iloc[-1]) else np.nan
+    ccc_val = latest.get("ccc_oas_pct")
+    sofr_val = latest.get("sofr_effr_bps")
+    regime_now = str(latest["regime"])
+    alarm_now = bool(alarm_s.iloc[-1])
+    sustained_alarm_now = bool(sustained_alarm_s.iloc[-1])
+    is_provisional = bool(latest["is_provisional"]) if pd.notna(latest.get("is_provisional")) else False
+    provisional_weeks = int(liq_df["is_provisional"].sum()) if "is_provisional" in liq_df.columns else 0
+
+    credit_parts: List[str] = []
+    if pd.notna(ccc_val):
+        credit_parts.append(f"Junk bonds (CCC) {float(ccc_val):.1f}%")
+    if pd.notna(sofr_val):
+        credit_parts.append(f"SOFR−EFFR {float(sofr_val):+.1f} bps")
+    base_credit_detail = " · ".join(credit_parts) if credit_parts else "No active credit-watch alert"
+    credit_watch = base_credit_detail
+    if sustained_alarm_now:
+        credit_detail = f"{base_credit_detail} — elevated 3+ wks (info only, does not override signal)"
+    elif alarm_now:
+        credit_detail = f"{base_credit_detail} — elevated (info only, does not override signal)"
+    else:
+        credit_detail = f"{base_credit_detail} — calm (info only)"
+
+    raw_note = f" (raw weekly: {comp:.1f})" if pd.notna(comp) else ""
+
+    pillars: List[Dict[str, Any]] = []
+    for col, short_label, label in (
+        ("smb_score", "Money & Bank Credit", "Broad Money & Bank Credit (45%)"),
+        ("capacity_score", "Collateral & Lev", "Collateral & Leverage (30%)"),
+        ("plumbing_score", "Conditions Mom", "Conditions Momentum (25%)"),
+    ):
+        pv = latest.get(col)
+        if pd.notna(pv):
+            pillars.append({"short_label": short_label, "label": label, "score": round(float(pv), 1)})
+
+    if is_buy_now:
+        signal_title = "BUY RISK ASSETS"
+        signal_action = "Invest weekly new cash into Risk Assets (and deploy any parked T-Bill cash)"
+        watch_tail = (
+            f" Note: Credit Watch is elevated ({base_credit_detail}) as context only."
+            if alarm_now
+            else ""
+        )
+        plain_reason = (
+            f"The {SIGNAL_EMA_WEEKS}-week Broad Liquidity trend is healthy ({smooth_now:.1f}/100{raw_note}). "
+            f"Green for {streak_weeks} week{'s' if streak_weeks != 1 else ''}.{watch_tail}"
+        )
+        cushion = (smooth_now - SIGNAL_PAUSE_THRESHOLD) if pd.notna(smooth_now) else np.nan
+        flip_conditions = [
+            {
+                "met": bool(pd.notna(smooth_now) and smooth_now >= SIGNAL_PAUSE_THRESHOLD),
+                "label": f"{SIGNAL_EMA_WEEKS}-Week Broad Liquidity Trend stays ≥ {int(SIGNAL_PAUSE_THRESHOLD)}",
+                "detail": (
+                    f"Currently {smooth_now:.1f}/100 (+{cushion:.1f} pts above pause line){raw_note}"
+                    if pd.notna(smooth_now)
+                    else "N/A"
+                ),
+            },
+            {
+                "met": not alarm_now,
+                "label": "Credit Watch (info only)",
+                "detail": credit_detail,
+            },
+        ]
+    else:
+        signal_title = "DON'T BUY RISK — PARK CASH"
+        signal_action = "Keep what you own; park weekly new cash in Non-Risk (T-Bills / Cash) until Green"
+        plain_reason = (
+            f"Keep existing holdings untouched and build dry powder in T-Bills/cash until the light flips Green. "
+            f"Red because the {SIGNAL_EMA_WEEKS}-week Broad Liquidity trend is weak ({smooth_now:.1f}/100{raw_note}, needs ≥ {int(SIGNAL_BUY_THRESHOLD)})."
+        )
+        gap = max(0.0, SIGNAL_BUY_THRESHOLD - smooth_now) if pd.notna(smooth_now) else np.nan
+        liq_ok = bool(pd.notna(smooth_now) and smooth_now >= SIGNAL_BUY_THRESHOLD)
+        liq_detail = (
+            f"Currently {smooth_now:.1f}/100 — needs +{gap:.1f} pts{raw_note}"
+            if pd.notna(smooth_now)
+            else "N/A"
+        )
+        flip_conditions = [
+            {
+                "met": liq_ok,
+                "label": f"{SIGNAL_EMA_WEEKS}-Week Broad Liquidity Trend ≥ {int(SIGNAL_BUY_THRESHOLD)}",
+                "detail": liq_detail,
+            },
+            {
+                "met": not alarm_now,
+                "label": "Credit Watch (info only)",
+                "detail": credit_detail,
+            },
+        ]
+
+    # Market alignment & buy-only stats
+    px_daily = prices_df[ASSET_TICKERS].sort_index().ffill()
+    valid_px_dates = prices_df[ASSET_TICKERS].dropna(how="all").index
+    market_as_of_date = valid_px_dates.max() if len(valid_px_dates) > 0 else dates[-1]
+    macro_lag_days = max(0, int((market_as_of_date - dates[-1]).days))
+    macro_is_stale = macro_lag_days > WALCL_WARN_STALE_DAYS
+
+    fri = px_daily.reindex(dates + pd.Timedelta(days=EXECUTION_LAG_DAYS), method="ffill")
+    fri.index = dates
+    valid_mask = fri[["SPY", "BTC-USD", "SHY"]].notna().all(axis=1)
+    fri_v = fri.loc[valid_mask]
+    buy_v = is_buy_series.loc[valid_mask]
+
+    flips = int((is_buy_series != is_buy_series.shift(1)).sum() - 1) if len(is_buy_series) > 1 else 0
+    whipsaw_count = 0
+    if len(is_buy_series) > 1:
+        run_len = 1
+        for i in range(1, len(is_buy_series)):
+            if bool(is_buy_series.iloc[i]) == bool(is_buy_series.iloc[i - 1]):
+                run_len += 1
+            else:
+                if run_len <= 3:
+                    whipsaw_count += 1
+                run_len = 1
+
+    pct_green = round(float(is_buy_series.mean() * 100.0), 1)
+    pct_red = round(100.0 - pct_green, 1)
+
+    spy_f13 = fri_v["SPY"].pct_change(13).shift(-13) * 100.0
+    btc_f13 = fri_v["BTC-USD"].pct_change(13).shift(-13) * 100.0
+
+    def _safe_mean(s: pd.Series) -> Optional[float]:
+        v = s.dropna()
+        return round(float(v.mean()), 1) if not v.empty else None
+
+    fri_5y = fri_v.iloc[-260:] if len(fri_v) > 260 else fri_v
+    buy_5y = buy_v.reindex(fri_5y.index)
+
+    buy_only_dca = {
+        "spy_signal": _simulate_buy_only_dca(fri_v["SPY"], fri_v["SHY"], buy_v),
+        "spy_blind": _simulate_buy_only_dca(fri_v["SPY"], fri_v["SHY"], pd.Series(True, index=fri_v.index)),
+        "btc_signal": _simulate_buy_only_dca(fri_v["BTC-USD"], fri_v["SHY"], buy_v),
+        "btc_blind": _simulate_buy_only_dca(fri_v["BTC-USD"], fri_v["SHY"], pd.Series(True, index=fri_v.index)),
+        "start_date": fri_v.index[0].strftime("%Y-%m-%d") if not fri_v.empty else "",
+        "end_date": fri_v.index[-1].strftime("%Y-%m-%d") if not fri_v.empty else "",
+        "weeks": int(len(fri_v)),
+        "recent_5y": {
+            "spy_signal": _simulate_buy_only_dca(fri_5y["SPY"], fri_5y["SHY"], buy_5y),
+            "spy_blind": _simulate_buy_only_dca(fri_5y["SPY"], fri_5y["SHY"], pd.Series(True, index=fri_5y.index)),
+            "btc_signal": _simulate_buy_only_dca(fri_5y["BTC-USD"], fri_5y["SHY"], buy_5y),
+            "btc_blind": _simulate_buy_only_dca(fri_5y["BTC-USD"], fri_5y["SHY"], pd.Series(True, index=fri_5y.index)),
+            "start_date": fri_5y.index[0].strftime("%Y-%m-%d") if not fri_5y.empty else "",
+            "end_date": fri_5y.index[-1].strftime("%Y-%m-%d") if not fri_5y.empty else "",
+            "weeks": int(len(fri_5y)),
+        },
+    }
+
+    return {
+        "is_buy_series": is_buy_series,
+        "smooth_score_series": smooth_s,
+        "smooth_score_now": None if pd.isna(smooth_now) else round(smooth_now, 1),
+        "is_buy_now": is_buy_now,
+        "signal_title": signal_title,
+        "signal_action": signal_action,
+        "plain_reason": plain_reason,
+        "streak_weeks": int(streak_weeks),
+        "streak_start_date": streak_start_date,
+        "composite_now": None if pd.isna(comp) else round(comp, 1),
+        "regime_now": regime_now,
+        "credit_alarm_now": alarm_now,
+        "sustained_credit_alarm_now": sustained_alarm_now,
+        "credit_watch": credit_watch,
+        "pillars": pillars,
+        "flip_conditions": flip_conditions,
+        "macro_as_of_date": dates[-1].strftime("%Y-%m-%d"),
+        "market_as_of_date": market_as_of_date.strftime("%Y-%m-%d"),
+        "macro_lag_days": macro_lag_days,
+        "macro_is_stale": macro_is_stale,
+        "is_provisional": is_provisional,
+        "provisional_weeks": provisional_weeks,
+        "live_spy_price": round(float(px_daily.loc[market_as_of_date, "SPY"]), 2) if pd.notna(px_daily.loc[market_as_of_date, "SPY"]) else None,
+        "live_btc_price": round(float(px_daily.loc[market_as_of_date, "BTC-USD"]), 2) if pd.notna(px_daily.loc[market_as_of_date, "BTC-USD"]) else None,
+        "stats": {
+            "pct_green": pct_green,
+            "pct_red": pct_red,
+            "flip_count": flips,
+            "whipsaw_count": whipsaw_count,
+            "fwd_13w": {
+                "spy_green": _safe_mean(spy_f13[buy_v]),
+                "spy_red": _safe_mean(spy_f13[~buy_v]),
+                "btc_green": _safe_mean(btc_f13[buy_v]),
+                "btc_red": _safe_mean(btc_f13[~buy_v]),
+            },
+            "buy_only_dca": buy_only_dca,
+        },
+    }
+
+
+def build_visual_signal_figure(
+    liq_df: pd.DataFrame,
+    prices_df: pd.DataFrame,
+    binary_signal: Dict[str, Any],
+) -> go.Figure:
+    """Create the 2-panel visual signal chart: Risk Price w/ Green/Red zones + 6W Smoothed Liquidity."""
+    dates = liq_df.index.sort_values()
+    is_buy: pd.Series = binary_signal["is_buy_series"].reindex(dates).fillna(False).astype(bool)
+    smooth_s: pd.Series = binary_signal.get(
+        "smooth_score_series",
+        liq_df.loc[dates, "composite"].astype(float).ewm(span=SIGNAL_EMA_WEEKS, adjust=False).mean(),
+    ).reindex(dates)
+    px_daily = prices_df[ASSET_TICKERS].sort_index().ffill()
+    valid_px_dates = prices_df[ASSET_TICKERS].dropna(how="all").index
+    market_end = valid_px_dates.max() if len(valid_px_dates) > 0 else dates[-1]
+
+    # Build continuous weekly-plus-live price series so the line ends on the latest market close
+    px_sig = px_daily.reindex(dates, method="ffill")
+    if market_end > dates[-1]:
+        live_row = pd.DataFrame([px_daily.loc[market_end].values], index=pd.DatetimeIndex([market_end]), columns=ASSET_TICKERS)
+        px_plot = pd.concat([px_sig, live_row])
+    else:
+        px_plot = px_sig
+
+    flip_to_buy_idx = is_buy.index[(is_buy) & (~is_buy.shift(1, fill_value=is_buy.iloc[0]))]
+    flip_to_red_idx = is_buy.index[(~is_buy) & (is_buy.shift(1, fill_value=is_buy.iloc[0]))]
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.70, 0.30],
+        subplot_titles=(
+            "Green = BUY RISK (new cash into Stocks/Crypto)  ·  Red = DON'T BUY (park new cash in T-Bills)",
+            f"6-Week Broad Liquidity Trend (0–100) — Buy ≥ {int(SIGNAL_BUY_THRESHOLD)} · Pause < {int(SIGNAL_PAUSE_THRESHOLD)}",
+        ),
+    )
+
+    # Background Green / Red signal zones on BOTH panels
+    for start_dt, end_dt, buy_flag in _binary_spans(is_buy, end_extend=market_end):
+        fill = "rgba(16, 185, 129, 0.14)" if buy_flag else "rgba(239, 68, 68, 0.15)"
+        for r in (1, 2):
+            fig.add_vrect(
+                x0=start_dt,
+                x1=end_dt,
+                fillcolor=fill,
+                line_width=0,
+                layer="below",
+                row=r,
+                col=1,
+            )
+
+    # Panel 1 traces: 0-2 = SPY (visible default), 3-5 = BTC (hidden default)
+    fig.add_trace(
+        go.Scatter(
+            x=px_plot.index,
+            y=px_plot["SPY"],
+            mode="lines",
+            name="Stocks (SPY)",
+            visible=True,
+            line=dict(color="#f8fafc", width=2.4),
+            hovertemplate="%{x|%Y-%m-%d}<br>SPY: $%{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=flip_to_buy_idx,
+            y=px_sig.loc[flip_to_buy_idx, "SPY"],
+            mode="markers",
+            name="Turned BUY ▲",
+            visible=True,
+            marker=dict(symbol="triangle-up", size=11, color="#10b981", line=dict(color="#022c22", width=1)),
+            hovertemplate="%{x|%Y-%m-%d}<br><b>TURNED GREEN (BUY)</b><br>SPY: $%{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=flip_to_red_idx,
+            y=px_sig.loc[flip_to_red_idx, "SPY"],
+            mode="markers",
+            name="Turned DON'T BUY ▼",
+            visible=True,
+            marker=dict(symbol="triangle-down", size=11, color="#ef4444", line=dict(color="#450a0a", width=1)),
+            hovertemplate="%{x|%Y-%m-%d}<br><b>TURNED RED (PARK CASH)</b><br>SPY: $%{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=px_plot.index,
+            y=px_plot["BTC-USD"],
+            mode="lines",
+            name="Crypto (BTC)",
+            visible=False,
+            line=dict(color="#fbbf24", width=2.4),
+            hovertemplate="%{x|%Y-%m-%d}<br>BTC: $%{y:,.0f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=flip_to_buy_idx,
+            y=px_sig.loc[flip_to_buy_idx, "BTC-USD"],
+            mode="markers",
+            name="Turned BUY ▲",
+            visible=False,
+            marker=dict(symbol="triangle-up", size=11, color="#10b981", line=dict(color="#022c22", width=1)),
+            hovertemplate="%{x|%Y-%m-%d}<br><b>TURNED GREEN (BUY)</b><br>BTC: $%{y:,.0f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=flip_to_red_idx,
+            y=px_sig.loc[flip_to_red_idx, "BTC-USD"],
+            mode="markers",
+            name="Turned DON'T BUY ▼",
+            visible=False,
+            marker=dict(symbol="triangle-down", size=11, color="#ef4444", line=dict(color="#450a0a", width=1)),
+            hovertemplate="%{x|%Y-%m-%d}<br><b>TURNED RED (PARK CASH)</b><br>BTC: $%{y:,.0f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    # Panel 2: faint raw weekly score + bold 6W smoothed trend (solid finalized + dashed BOJ lag)
+    fig.add_hline(y=SIGNAL_BUY_THRESHOLD, line_width=1.3, line_dash="dash", line_color="#10b981", row=2, col=1)
+    fig.add_hline(y=SIGNAL_PAUSE_THRESHOLD, line_width=1.2, line_dash="dot", line_color="#ef4444", row=2, col=1)
+
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=liq_df.loc[dates, "composite"],
+            mode="lines",
+            name="Raw weekly",
+            showlegend=False,
+            line=dict(color="rgba(148, 163, 184, 0.30)", width=1.1),
+            hovertemplate="%{x|%Y-%m-%d}<br>Raw weekly: %{y:.1f}<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    if "is_provisional" in liq_df.columns:
+        final_mask = ~liq_df.loc[dates, "is_provisional"].astype(bool)
+    else:
+        final_mask = pd.Series(True, index=dates)
+    final_s = smooth_s.loc[final_mask]
+    prov_s = smooth_s.loc[~final_mask]
+
+    fig.add_trace(
+        go.Scatter(
+            x=final_s.index,
+            y=final_s.values,
+            mode="lines",
+            name="6W Liquidity Trend",
+            line=dict(color="#38bdf8", width=2.6),
+            hovertemplate="%{x|%Y-%m-%d}<br>6W Trend: %{y:.1f} / 100<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    if not prov_s.empty:
+        prov_plot = pd.concat([final_s.iloc[[-1]], prov_s]) if not final_s.empty else prov_s
+        fig.add_trace(
+            go.Scatter(
+                x=prov_plot.index,
+                y=prov_plot.values,
+                mode="lines+markers",
+                name="Provisional (BOJ lag)",
+                line=dict(color="#7dd3fc", width=2.3, dash="dash"),
+                marker=dict(size=4.5, color="#7dd3fc"),
+                hovertemplate="%{x|%Y-%m-%d}<br>6W Trend (BOJ lag): %{y:.1f} / 100<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+
+    latest_smooth = float(smooth_s.iloc[-1])
+    badge_col = "#10b981" if binary_signal["is_buy_now"] else "#ef4444"
+    fig.add_annotation(
+        x=dates[-1],
+        y=latest_smooth,
+        text=f"<b>{latest_smooth:.1f}</b>",
+        showarrow=True,
+        arrowhead=0,
+        ax=28,
+        ay=-14,
+        font=dict(size=11, color="#f8fafc"),
+        bgcolor="rgba(15, 23, 42, 0.90)",
+        bordercolor=badge_col,
+        borderwidth=1.4,
+        borderpad=3,
+        row=2,
+        col=1,
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0b1220",
+        height=650,
+        margin=dict(l=58, r=36, t=68, b=38),
+        hovermode="x unified",
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.03,
+            xanchor="left",
+            x=0.0,
+            font=dict(size=11, color="#cbd5e1"),
+        ),
+        font=dict(
+            family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+            color="#e2e8f0",
+        ),
+    )
+
+    fig.update_xaxes(
+        gridcolor="rgba(148, 163, 184, 0.10)",
+        zeroline=False,
+        showspikes=True,
+        spikecolor="#64748b",
+        spikethickness=1,
+    )
+    fig.update_xaxes(
+        rangeselector=dict(
+            bgcolor="#1e293b",
+            activecolor="#38bdf8",
+            font=dict(color="#e2e8f0", size=11),
+            x=1.0,
+            xanchor="right",
+            y=1.10,
+            yanchor="top",
+            buttons=[
+                dict(count=1, label="1Y", step="year", stepmode="backward"),
+                dict(count=3, label="3Y", step="year", stepmode="backward"),
+                dict(count=5, label="5Y", step="year", stepmode="backward"),
+                dict(step="all", label="ALL"),
+            ],
+        ),
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(gridcolor="rgba(148, 163, 184, 0.10)", zeroline=False)
+    fig.update_yaxes(title_text="SPY ($)", type="linear", row=1, col=1)
+    fig.update_yaxes(range=[0, 100], dtick=25, title_text="Score", row=2, col=1)
+
+    for ann in fig.layout.annotations:
+        if ann.text and not ann.text.startswith("<b>"):
+            ann.font.size = 12
+            ann.font.color = "#cbd5e1"
+
+    return fig
