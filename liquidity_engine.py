@@ -1,10 +1,18 @@
-"""FRED-backed Global / US Net Liquidity Monitor (3-Pillar 0-100 Composite).
+"""FRED-backed G3 Global Liquidity Monitor (3-Pillar 0-100 Composite).
 
-Fetches official Federal Reserve H.4.1 and market stress series from FRED,
-normalizes all balance-sheet series to Billions of USD, computes:
-  - Quantity Pillar (30%): US Net Liquidity (WALCL/1000 - WTREGEN/1000 - RRPONTSYD)
-  - Impulse Pillar (50%): 26-week (6M) % rate of change of Net Liquidity
-  - Stress Pillar (20%): Inverted equal-weight mean of CCC OAS, SOFR-EFFR, Broad USD
+Fetches official central bank balance sheets and full-history market stress series
+from FRED, normalizes all balance-sheet series to Billions of USD, and computes:
+  - Quantity Pillar (30%): G3 Liquidity (US Net Liquidity + ECB USD + BOJ USD)
+      * US Net Liquidity = WALCL/1000 - WDTGAL/1000 - RRPONTSYD (all Wednesday point-in-time)
+      * ECB USD = (ECBASSETSW/1000) * DEXUSEU
+      * BOJ USD = (JPNASSETS/10) / DEXJPUS
+  - Impulse Pillar (50%): 26-week (6M) % rate of change of G3 Liquidity
+  - Stress Pillar (20%): Inverted equal-weight mean of full-history series
+      (BAA10Y, NFCI, and DTWEXBGS 26W ROC). All 3 components are required so the
+      formula never silently drifts over the backtest window.
+
+Tactical watch series (BAMLH0A3HYC, SOFR, DFF) are fetched for current KPI display
+and CSV reference only — they are excluded from the 10-year composite score.
 
 Writes:
   - data/liquidity_history.csv
@@ -19,7 +27,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Set
 
 import numpy as np
 import pandas as pd
@@ -35,45 +43,80 @@ MAX_RETRIES = 3
 ROLLING_PCT_WEEKS = 252  # ~5-year lookback for 0-100 percentile scaling
 MIN_PCT_PERIODS = 52
 MOMENTUM_WEEKS = 26      # 6-month impulse
-PROVISIONAL_WEEKS = 16   # Dashed zone (provisional lag window)
-FLASH_WEEKS = 4          # Dotted zone (recent flash estimates)
+
+MAX_WEEKLY_STALE_DAYS = 14
+MAX_MONTHLY_STALE_DAYS = 65
 
 DATA_OUTPUT_PATH = Path("data") / "liquidity_history.csv"
 HTML_OUTPUT_PATH = Path("docs") / "index.html"
 DOTENV_PATH = Path(".env")
 
-# Verified FRED units:
-#   WALCL       : Millions of USD (Weekly, Wednesday)      -> / 1000.0 => Billions USD
-#   WTREGEN     : Millions of USD (Weekly, Wednesday avg)  -> / 1000.0 => Billions USD
-#   RRPONTSYD   : Billions of USD (Daily)                  -> / 1.0    => Billions USD
-#   BAMLH0A3HYC : Percent (Daily, ICE BofA CCC & Lower HY OAS)
-#   SOFR        : Percent (Daily)
-#   DFF         : Percent (Daily, Effective Fed Funds Rate)
-#   DTWEXBGS    : Index (Daily, Nominal Broad Trade-Weighted USD)
+# Verified FRED units & divisors to target units (Billions for balance sheets):
+#   WALCL       : Millions of USD (Weekly, Wed level)  -> / 1000.0 => Billions USD
+#   WDTGAL      : Millions of USD (Weekly, Wed level)  -> / 1000.0 => Billions USD
+#   RRPONTSYD   : Billions of USD (Daily)              -> / 1.0    => Billions USD
+#   ECBASSETSW  : Millions of EUR (Weekly)             -> / 1000.0 => Billions EUR
+#   DEXUSEU     : USD per 1 EUR (Daily)                -> / 1.0
+#   JPNASSETS   : 100 Millions of JPY (Monthly)        -> / 10.0   => Billions JPY
+#   DEXJPUS     : JPY per 1 USD (Daily)                -> / 1.0
+#   BAA10Y      : Percent (Daily, 1986-present)        -> / 1.0
+#   NFCI        : Index (Weekly, 1971-present)         -> / 1.0
+#   DTWEXBGS    : Index (Daily, 2006-present)          -> / 1.0
+# Optional tactical watch (display / CSV only, NOT scored in composite):
+#   BAMLH0A3HYC : Percent (Daily, rolling ~3Y history) -> / 1.0
+#   SOFR        : Percent (Daily, 2018-present)        -> / 1.0
+#   DFF         : Percent (Daily, 1954-present)        -> / 1.0
 FRED_SERIES: Dict[str, tuple[str, float]] = {
     "WALCL": ("fed_assets_bn", 1000.0),
-    "WTREGEN": ("tga_bn", 1000.0),
+    "WDTGAL": ("tga_bn", 1000.0),
     "RRPONTSYD": ("rrp_bn", 1.0),
+    "ECBASSETSW": ("ecb_assets_eur_bn", 1000.0),
+    "DEXUSEU": ("eur_usd", 1.0),
+    "JPNASSETS": ("boj_assets_jpy_bn", 10.0),
+    "DEXJPUS": ("jpy_per_usd", 1.0),
+    "BAA10Y": ("baa10y_pct", 1.0),
+    "NFCI": ("nfci", 1.0),
+    "DTWEXBGS": ("broad_usd", 1.0),
+    # Optional tactical watch
     "BAMLH0A3HYC": ("ccc_oas_pct", 1.0),
     "SOFR": ("sofr_pct", 1.0),
     "DFF": ("effr_pct", 1.0),
-    "DTWEXBGS": ("broad_usd", 1.0),
 }
+
+CORE_DAILY_WEEKLY_SERIES: Set[str] = {
+    "WALCL",
+    "WDTGAL",
+    "RRPONTSYD",
+    "ECBASSETSW",
+    "DEXUSEU",
+    "DEXJPUS",
+    "BAA10Y",
+    "NFCI",
+    "DTWEXBGS",
+}
+CORE_MONTHLY_SERIES: Set[str] = {"JPNASSETS"}
+OPTIONAL_SERIES: Set[str] = {"BAMLH0A3HYC", "SOFR", "DFF"}
 
 CSV_COLUMNS = [
     "fed_assets_bn",
     "tga_bn",
     "rrp_bn",
-    "net_liquidity_bn",
-    "liq_4w_bn",
-    "liq_6m_roc_pct",
+    "us_net_liq_bn",
+    "ecb_usd_bn",
+    "boj_usd_bn",
+    "g3_liquidity_bn",
+    "g3_6m_roc_pct",
+    "baa10y_pct",
+    "nfci",
+    "broad_usd",
+    "usd_6m_roc_pct",
     "ccc_oas_pct",
     "sofr_effr_bps",
-    "broad_usd",
     "qty_score",
     "impulse_score",
     "stress_score",
     "composite",
+    "is_provisional",
     "regime",
 ]
 
@@ -81,12 +124,17 @@ ROUND_DIGITS: Dict[str, int] = {
     "fed_assets_bn": 2,
     "tga_bn": 2,
     "rrp_bn": 2,
-    "net_liquidity_bn": 2,
-    "liq_4w_bn": 2,
-    "liq_6m_roc_pct": 3,
+    "us_net_liq_bn": 2,
+    "ecb_usd_bn": 2,
+    "boj_usd_bn": 2,
+    "g3_liquidity_bn": 2,
+    "g3_6m_roc_pct": 3,
+    "baa10y_pct": 3,
+    "nfci": 4,
+    "broad_usd": 3,
+    "usd_6m_roc_pct": 3,
     "ccc_oas_pct": 3,
     "sofr_effr_bps": 2,
-    "broad_usd": 3,
     "qty_score": 2,
     "impulse_score": 2,
     "stress_score": 2,
@@ -213,6 +261,45 @@ def fetch_fred_series(
     return series[~series.index.duplicated(keep="last")].sort_index()
 
 
+def validate_freshness(
+    raw_series: Dict[str, pd.Series],
+    max_weekly_stale_days: int = MAX_WEEKLY_STALE_DAYS,
+    max_monthly_stale_days: int = MAX_MONTHLY_STALE_DAYS,
+) -> None:
+    """Fail loudly if any core FRED series is missing or stale relative to WALCL."""
+    walcl = raw_series.get("WALCL")
+    if walcl is None or walcl.empty:
+        raise RuntimeError("Core series 'WALCL' is missing or empty.")
+
+    walcl_last = walcl.index.max()
+    stale_errors = []
+
+    for series_id in sorted(CORE_DAILY_WEEKLY_SERIES):
+        s = raw_series.get(series_id)
+        if s is None or s.empty:
+            stale_errors.append(f"{series_id}: missing/empty")
+            continue
+        age_days = (walcl_last - s.index.max()).days
+        if age_days > max_weekly_stale_days:
+            stale_errors.append(
+                f"{series_id}: last obs {s.index.max().date()} is {age_days}d behind WALCL ({walcl_last.date()}), limit {max_weekly_stale_days}d"
+            )
+
+    for series_id in sorted(CORE_MONTHLY_SERIES):
+        s = raw_series.get(series_id)
+        if s is None or s.empty:
+            stale_errors.append(f"{series_id}: missing/empty")
+            continue
+        age_days = (walcl_last - s.index.max()).days
+        if age_days > max_monthly_stale_days:
+            stale_errors.append(
+                f"{series_id}: last obs {s.index.max().date()} is {age_days}d behind WALCL ({walcl_last.date()}), limit {max_monthly_stale_days}d"
+            )
+
+    if stale_errors:
+        raise RuntimeError("FRED freshness check failed:\n  - " + "\n  - ".join(stale_errors))
+
+
 def rolling_percentile_rank(
     s: pd.Series,
     window: int = ROLLING_PCT_WEEKS,
@@ -225,7 +312,6 @@ def rolling_percentile_rank(
         last = arr[-1]
         if np.isnan(last) or valid.size < min_periods:
             return np.nan
-        # Average rank for ties, matching pandas rank(pct=True) * 100
         less = np.sum(valid < last)
         equal = np.sum(valid == last)
         avg_rank = less + (equal + 1.0) / 2.0
@@ -236,11 +322,13 @@ def rolling_percentile_rank(
 
 
 def classify_regime(row: pd.Series) -> str:
-    """Classify macro liquidity regime from Stress pillar and 0-100 Composite score."""
+    """Classify macro liquidity regime with reduced false-alarm Risk-Off gating."""
     stress = row.get("stress_score")
     composite = row.get("composite")
 
-    if pd.notna(stress) and stress < 25.0:
+    if pd.notna(stress) and (
+        stress < 12.0 or (stress < 20.0 and pd.notna(composite) and composite < 50.0)
+    ):
         return "Stress / Risk-Off"
     if pd.notna(composite) and composite >= 60.0:
         return "Expansion (Risk-On)"
@@ -249,59 +337,72 @@ def classify_regime(row: pd.Series) -> str:
     return "Neutral / Chop"
 
 
-def build_liquidity_dataset(raw_series: Dict[str, pd.Series]) -> pd.DataFrame:
-    """Align raw FRED series to WALCL Wednesdays and compute 3-pillar scores."""
-    if "WALCL" not in raw_series or raw_series["WALCL"].empty:
+def build_liquidity_dataset(
+    raw_series: Dict[str, pd.Series],
+    check_freshness: bool = True,
+) -> pd.DataFrame:
+    """Align raw FRED series to WALCL Wednesdays and compute G3 3-pillar scores."""
+    if check_freshness:
+        validate_freshness(raw_series)
+    elif "WALCL" not in raw_series or raw_series["WALCL"].empty:
         raise ValueError("WALCL series is required and cannot be empty.")
 
     converted: Dict[str, pd.Series] = {}
     for series_id, (col_name, divisor) in FRED_SERIES.items():
         s = raw_series.get(series_id, pd.Series(dtype="float64"))
-        converted[col_name] = s / divisor if not s.empty else s
+        converted[col_name] = s / divisor if not s.empty else pd.Series(dtype="float64")
 
     non_empty = [s for s in converted.values() if not s.empty]
     min_date = min(s.index.min() for s in non_empty)
     max_date = max(s.index.max() for s in non_empty)
     daily_index = pd.date_range(start=min_date, end=max_date, freq="D")
 
+    monthly_cols = {FRED_SERIES[sid][0] for sid in CORE_MONTHLY_SERIES}
     daily_df = pd.DataFrame(index=daily_index)
     for col_name, s in converted.items():
-        if not s.empty:
-            daily_df[col_name] = s.reindex(daily_index).ffill(limit=10)
-        else:
+        if s.empty:
             daily_df[col_name] = np.nan
+            continue
+        limit = MAX_MONTHLY_STALE_DAYS if col_name in monthly_cols else MAX_WEEKLY_STALE_DAYS
+        daily_df[col_name] = s.reindex(daily_index).ffill(limit=limit)
 
     walcl_dates = converted["fed_assets_bn"].index.sort_values()
     df = daily_df.reindex(walcl_dates).copy()
     df.index.name = "date"
 
-    # Quantity Pillar: US Net Liquidity in Billions of USD
-    df["net_liquidity_bn"] = df["fed_assets_bn"] - df["tga_bn"] - df["rrp_bn"]
-    df["liq_4w_bn"] = df["net_liquidity_bn"].diff(4)
-    df["liq_6m_roc_pct"] = df["net_liquidity_bn"].pct_change(MOMENTUM_WEEKS) * 100.0
+    # Central Bank Balance Sheets (all in Billions of USD)
+    df["us_net_liq_bn"] = df["fed_assets_bn"] - df["tga_bn"] - df["rrp_bn"]
+    df["ecb_usd_bn"] = df["ecb_assets_eur_bn"] * df["eur_usd"]
+    df["boj_usd_bn"] = df["boj_assets_jpy_bn"] / df["jpy_per_usd"]
+    df["g3_liquidity_bn"] = df["us_net_liq_bn"] + df["ecb_usd_bn"] + df["boj_usd_bn"]
+
+    # Rates of change & tactical funding spread
+    df["g3_6m_roc_pct"] = df["g3_liquidity_bn"].pct_change(MOMENTUM_WEEKS) * 100.0
+    df["usd_6m_roc_pct"] = df["broad_usd"].pct_change(MOMENTUM_WEEKS) * 100.0
     df["sofr_effr_bps"] = (df["sofr_pct"] - df["effr_pct"]) * 100.0
 
-    # Pillar 1: Quantity (30% weight)
+    # Pillar 1: Quantity (30% weight) — G3 Liquidity level
     df["qty_score"] = rolling_percentile_rank(
-        df["net_liquidity_bn"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+        df["g3_liquidity_bn"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
 
-    # Pillar 2: Impulse (50% weight)
+    # Pillar 2: Impulse (50% weight) — G3 6M % ROC
     df["impulse_score"] = rolling_percentile_rank(
-        df["liq_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
+        df["g3_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
 
-    # Pillar 3: Stress / Collateral (20% weight, inverted so higher = healthier / looser)
-    s_ccc = rolling_percentile_rank(
-        df["ccc_oas_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    # Pillar 3: Stress / Financial Conditions (20% weight, inverted: higher = looser / healthier)
+    # All 3 components span full history; skipna=False prevents silent formula drift.
+    s_baa = rolling_percentile_rank(
+        df["baa10y_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
-    s_spread = rolling_percentile_rank(
-        df["sofr_effr_bps"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    s_nfci = rolling_percentile_rank(
+        df["nfci"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
-    s_usd = rolling_percentile_rank(
-        df["broad_usd"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
+    s_usd_roc = rolling_percentile_rank(
+        df["usd_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
-    df["stress_score"] = pd.concat([s_ccc, s_spread, s_usd], axis=1).mean(axis=1, skipna=True)
+    df["stress_score"] = pd.concat([s_baa, s_nfci, s_usd_roc], axis=1).mean(axis=1, skipna=False)
 
     # Weighted 0-100 Composite
     df["composite"] = (
@@ -309,8 +410,15 @@ def build_liquidity_dataset(raw_series: Dict[str, pd.Series]) -> pd.DataFrame:
         + 0.30 * df["qty_score"]
         + 0.20 * df["stress_score"]
     )
-    df["regime"] = df.apply(classify_regime, axis=1)
 
+    # Honest provisional flag strictly for actual BOJ monthly reporting lag
+    boj_last = raw_series["JPNASSETS"].index.max() if "JPNASSETS" in raw_series and not raw_series["JPNASSETS"].empty else pd.NaT
+    if pd.notna(boj_last):
+        df["is_provisional"] = df.index > boj_last
+    else:
+        df["is_provisional"] = False
+
+    df["regime"] = df.apply(classify_regime, axis=1)
     return df.dropna(subset=["composite"])[CSV_COLUMNS].copy()
 
 
@@ -347,14 +455,10 @@ def _regime_colors(regime: str) -> tuple[str, str]:
 
 
 def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
-    """Create the 3-panel synced Plotly figure with Solid/Dashed/Dotted flash zones."""
-    n = len(df)
-    idx_prov_start = max(0, n - PROVISIONAL_WEEKS)
-    idx_flash_start = max(0, n - FLASH_WEEKS)
-
-    final_seg = df.iloc[: idx_prov_start + 1]
-    prov_seg = df.iloc[idx_prov_start : idx_flash_start + 1]
-    flash_seg = df.iloc[idx_flash_start:]
+    """Create the 3-panel synced Plotly figure with honest BOJ-lag provisional styling."""
+    final_mask = ~df["is_provisional"].astype(bool)
+    final_df = df.loc[final_mask]
+    prov_df = df.loc[~final_mask]
 
     latest_date = df.index[-1]
     latest_comp = float(df["composite"].iloc[-1])
@@ -366,54 +470,49 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         vertical_spacing=0.07,
         row_heights=[0.40, 0.30, 0.30],
         subplot_titles=(
-            f"Composite Liquidity Momentum (0–100) — Latest: {latest_comp:.1f}",
+            f"G3 Composite Liquidity Momentum (0–100) — Latest: {latest_comp:.1f}",
             "Underlying Pillars: Impulse (50%) · Quantity (30%) · Stress Inverted (20%)",
-            "US Net Liquidity & Fed Balance Sheet ($ Trillions)",
+            "G3 Global Liquidity & Central Bank Breakdown ($ Trillions)",
         ),
     )
 
-    # Panel 1: Composite with Solid / Dashed / Dotted zones
+    # Panel 1: Composite — solid finalized, dashed strictly for BOJ monthly lag
     fig.add_hrect(y0=0, y1=40, fillcolor="rgba(239, 68, 68, 0.06)", line_width=0, row=1, col=1)
     fig.add_hrect(y0=60, y1=100, fillcolor="rgba(16, 185, 129, 0.06)", line_width=0, row=1, col=1)
     fig.add_hline(y=50, line_width=1, line_dash="solid", line_color="#475569", row=1, col=1)
 
     fig.add_trace(
         go.Scatter(
-            x=final_seg.index,
-            y=final_seg["composite"],
+            x=final_df.index,
+            y=final_df["composite"],
             mode="lines",
-            name="Composite — Finalized",
+            name="Composite — Finalized G3",
             line=dict(color="#38bdf8", width=2.4),
-            hovertemplate="%{x|%Y-%m-%d}<br>Composite (Final): %{y:.1f} / 100<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Composite (Final G3): %{y:.1f} / 100<extra></extra>",
         ),
         row=1,
         col=1,
     )
-    fig.add_trace(
-        go.Scatter(
-            x=prov_seg.index,
-            y=prov_seg["composite"],
-            mode="lines",
-            name=f"Provisional ({PROVISIONAL_WEEKS}W)",
-            line=dict(color="#38bdf8", width=2.2, dash="dash"),
-            hovertemplate="%{x|%Y-%m-%d}<br>Composite (Provisional): %{y:.1f} / 100<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=flash_seg.index,
-            y=flash_seg["composite"],
-            mode="lines+markers",
-            name=f"Flash ({FLASH_WEEKS}W)",
-            line=dict(color="#7dd3fc", width=2.2, dash="dot"),
-            marker=dict(size=5.5, color="#7dd3fc"),
-            hovertemplate="%{x|%Y-%m-%d}<br>Composite (Flash): %{y:.1f} / 100<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
+    if not prov_df.empty:
+        # Overlap last finalized point so the dashed line connects seamlessly
+        if not final_df.empty:
+            prov_plot = pd.concat([final_df.iloc[[-1]], prov_df])
+        else:
+            prov_plot = prov_df
+        fig.add_trace(
+            go.Scatter(
+                x=prov_plot.index,
+                y=prov_plot["composite"],
+                mode="lines+markers",
+                name="Provisional (BOJ monthly lag)",
+                line=dict(color="#7dd3fc", width=2.2, dash="dash"),
+                marker=dict(size=5.0, color="#7dd3fc"),
+                hovertemplate="%{x|%Y-%m-%d}<br>Composite (BOJ lag): %{y:.1f} / 100<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+
     fig.add_annotation(
         x=latest_date,
         y=latest_comp,
@@ -438,7 +537,7 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             x=df.index,
             y=df["impulse_score"],
             mode="lines",
-            name="Impulse (6M ROC, 50%)",
+            name="Impulse (G3 6M ROC, 50%)",
             line=dict(color="#f59e0b", width=1.9),
             hovertemplate="%{x|%Y-%m-%d}<br>Impulse: %{y:.1f}<extra></extra>",
         ),
@@ -450,7 +549,7 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             x=df.index,
             y=df["qty_score"],
             mode="lines",
-            name="Quantity (Net Liq, 30%)",
+            name="Quantity (G3 Level, 30%)",
             line=dict(color="#60a5fa", width=1.9),
             hovertemplate="%{x|%Y-%m-%d}<br>Quantity: %{y:.1f}<extra></extra>",
         ),
@@ -470,15 +569,53 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         col=1,
     )
 
-    # Panel 3: Raw Net Liquidity & Fed Plumbing ($T)
+    # Panel 3: G3 Global Liquidity & Central Bank Breakdown ($T)
     fig.add_trace(
         go.Scatter(
             x=df.index,
-            y=df["net_liquidity_bn"] / 1000.0,
+            y=df["g3_liquidity_bn"] / 1000.0,
+            mode="lines",
+            name="G3 Total Liquidity ($T)",
+            line=dict(color="#22d3ee", width=2.3),
+            hovertemplate="%{x|%Y-%m-%d}<br>G3 Liquidity: $%{y:.3f}T<extra></extra>",
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=df["us_net_liq_bn"] / 1000.0,
             mode="lines",
             name="US Net Liquidity ($T)",
-            line=dict(color="#22d3ee", width=2.2),
-            hovertemplate="%{x|%Y-%m-%d}<br>Net Liquidity: $%{y:.3f}T<extra></extra>",
+            line=dict(color="#a78bfa", width=1.8),
+            hovertemplate="%{x|%Y-%m-%d}<br>US Net Liq: $%{y:.3f}T<extra></extra>",
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=df["ecb_usd_bn"] / 1000.0,
+            mode="lines",
+            name="ECB Assets ($T)",
+            visible="legendonly",
+            line=dict(color="#34d399", width=1.6),
+            hovertemplate="%{x|%Y-%m-%d}<br>ECB USD: $%{y:.3f}T<extra></extra>",
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=df["boj_usd_bn"] / 1000.0,
+            mode="lines",
+            name="BOJ Assets ($T)",
+            visible="legendonly",
+            line=dict(color="#f472b6", width=1.6),
+            hovertemplate="%{x|%Y-%m-%d}<br>BOJ USD: $%{y:.3f}T<extra></extra>",
         ),
         row=3,
         col=1,
@@ -489,34 +626,9 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             y=df["fed_assets_bn"] / 1000.0,
             mode="lines",
             name="Fed Assets / WALCL ($T)",
-            line=dict(color="#a78bfa", width=1.5, dash="dot"),
+            visible="legendonly",
+            line=dict(color="#fbbf24", width=1.5, dash="dot"),
             hovertemplate="%{x|%Y-%m-%d}<br>WALCL: $%{y:.3f}T<extra></extra>",
-        ),
-        row=3,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["tga_bn"] / 1000.0,
-            mode="lines",
-            name="TGA ($T)",
-            visible="legendonly",
-            line=dict(color="#fbbf24", width=1.5),
-            hovertemplate="%{x|%Y-%m-%d}<br>TGA: $%{y:.3f}T<extra></extra>",
-        ),
-        row=3,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["rrp_bn"] / 1000.0,
-            mode="lines",
-            name="ON RRP ($T)",
-            visible="legendonly",
-            line=dict(color="#f472b6", width=1.5),
-            hovertemplate="%{x|%Y-%m-%d}<br>ON RRP: $%{y:.3f}T<extra></extra>",
         ),
         row=3,
         col=1,
@@ -579,7 +691,9 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
 
 
 def export_html_dashboard(
-    df: pd.DataFrame, output_path: Path = HTML_OUTPUT_PATH
+    df: pd.DataFrame,
+    output_path: Path = HTML_OUTPUT_PATH,
+    boj_last_date: str = "N/A",
 ) -> None:
     """Render and write the responsive dark-themed HTML dashboard."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -596,15 +710,11 @@ def export_html_dashboard(
         if len(df) >= 5 and pd.notna(df["composite"].iloc[-5])
         else np.nan
     )
-    prev_1w_liq = (
-        float(latest["net_liquidity_bn"] - df["net_liquidity_bn"].iloc[-2])
-        if len(df) >= 2 and pd.notna(df["net_liquidity_bn"].iloc[-2])
-        else np.nan
-    )
 
     regime = str(latest["regime"])
     regime_fg, regime_bg = _regime_colors(regime)
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    prov_count = int(df["is_provisional"].sum())
 
     fig = build_dashboard_figure(df)
     chart_html = fig.to_html(
@@ -621,15 +731,17 @@ def export_html_dashboard(
     kpi_qty = _fmt_num(latest["qty_score"], ".1f")
     kpi_stress = _fmt_num(latest["stress_score"], ".1f")
 
-    kpi_net_liq = _fmt_num(latest["net_liquidity_bn"], ".3f", prefix="$", suffix="T", scale=1000.0)
-    kpi_liq_1w = _fmt_num(prev_1w_liq, "+.1f", prefix="$", suffix="B")
-    kpi_liq_6m = _fmt_num(latest["liq_6m_roc_pct"], "+.2f", suffix="%")
+    kpi_g3 = _fmt_num(latest["g3_liquidity_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_us = _fmt_num(latest["us_net_liq_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_ecb = _fmt_num(latest["ecb_usd_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_boj = _fmt_num(latest["boj_usd_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
+    kpi_g3_6m = _fmt_num(latest["g3_6m_roc_pct"], "+.2f", suffix="%")
 
     kpi_walcl = _fmt_num(latest["fed_assets_bn"], ".2f", prefix="$", suffix="T", scale=1000.0)
     kpi_tga = _fmt_num(latest["tga_bn"], ".1f", prefix="$", suffix="B")
     kpi_rrp = _fmt_num(latest["rrp_bn"], ".1f", prefix="$", suffix="B")
+    kpi_baa = _fmt_num(latest["baa10y_pct"], ".2f", suffix="%")
     kpi_ccc = _fmt_num(latest["ccc_oas_pct"], ".2f", suffix="%")
-    kpi_usd = _fmt_num(latest["broad_usd"], ".1f")
     kpi_sofr_effr = _fmt_num(latest["sofr_effr_bps"], "+.1f", suffix=" bps")
 
     page_html = f"""<!DOCTYPE html>
@@ -637,7 +749,7 @@ def export_html_dashboard(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Global Liquidity Monitor</title>
+  <title>Global Liquidity Monitor (G3)</title>
   <style>
     :root {{
       --bg: #020617;
@@ -761,12 +873,12 @@ def export_html_dashboard(
   <div class="container">
     <header>
       <div>
-        <h1>Global Liquidity Monitor</h1>
-        <p class="subtitle">3-Pillar 0–100 Composite, Impulse &amp; US Net Liquidity — Official FRED Data (Weekly H.4.1)</p>
+        <h1>Global Liquidity Monitor (G3)</h1>
+        <p class="subtitle">Fed Net Liquidity + ECB + BOJ (USD) · 3-Pillar 0–100 Composite · Full-History FRED Series</p>
       </div>
       <div class="header-meta">
         <span class="badge">{html.escape(regime)}</span>
-        <span class="updated">H.4.1 Date: {html.escape(latest_date)} &middot; Updated {html.escape(updated_utc)}</span>
+        <span class="updated">H.4.1: {html.escape(latest_date)} &middot; BOJ: {html.escape(boj_last_date)} &middot; Updated {html.escape(updated_utc)}</span>
       </div>
     </header>
 
@@ -782,14 +894,14 @@ def export_html_dashboard(
         <div class="card-sub">Impulse (50%): {html.escape(kpi_imp)} &middot; Qty (30%): {html.escape(kpi_qty)} &middot; Stress (20%): {html.escape(kpi_stress)}</div>
       </div>
       <div class="card">
-        <div class="card-label">US Net Liquidity</div>
-        <div class="card-value">{html.escape(kpi_net_liq)}</div>
-        <div class="card-sub">1W Delta: {html.escape(kpi_liq_1w)} &middot; 6M ROC: {html.escape(kpi_liq_6m)}</div>
+        <div class="card-label">G3 Global Liquidity</div>
+        <div class="card-value">{html.escape(kpi_g3)}</div>
+        <div class="card-sub">US: {html.escape(kpi_us)} &middot; ECB: {html.escape(kpi_ecb)} &middot; BOJ: {html.escape(kpi_boj)}<br>G3 6M ROC: {html.escape(kpi_g3_6m)}</div>
       </div>
       <div class="card">
-        <div class="card-label">Plumbing &amp; Stress</div>
+        <div class="card-label">US Plumbing &amp; Tactical Watch</div>
         <div class="card-value">{html.escape(kpi_walcl)} <span style="font-size:0.82rem;font-weight:500;color:#94a3b8;">WALCL</span></div>
-        <div class="card-sub">TGA: {html.escape(kpi_tga)} &middot; RRP: {html.escape(kpi_rrp)}<br>CCC OAS: {html.escape(kpi_ccc)} &middot; USD: {html.escape(kpi_usd)} &middot; SOFR&minus;EFFR: {html.escape(kpi_sofr_effr)}</div>
+        <div class="card-sub">TGA (Wed): {html.escape(kpi_tga)} &middot; RRP: {html.escape(kpi_rrp)}<br>Baa10Y: {html.escape(kpi_baa)} &middot; CCC OAS*: {html.escape(kpi_ccc)} &middot; SOFR&minus;EFFR*: {html.escape(kpi_sofr_effr)}</div>
       </div>
     </section>
 
@@ -799,13 +911,17 @@ def export_html_dashboard(
 
     <footer>
       <strong>Formula &amp; Methodology:</strong>
-      <code>Net Liquidity = WALCL/1000 &minus; WTREGEN/1000 &minus; RRPONTSYD</code> (all normalized to Billions of USD; both <code>WALCL</code> and <code>WTREGEN</code> are reported in Millions by FRED).
-      Each pillar uses a rolling <code>252W</code> percentile rank (0–100):
-      <strong>Impulse (50%)</strong> = 26W % change of Net Liquidity;
-      <strong>Quantity (30%)</strong> = Net Liquidity level;
-      <strong>Stress (20%, inverted)</strong> = equal-weight mean of inverted <code>BAMLH0A3HYC</code> (CCC OAS), <code>SOFR &minus; DFF</code> spread, and <code>DTWEXBGS</code> (Broad USD) so higher scores mean looser conditions.
-      Visual zones on Composite: solid = finalized, dashed = trailing <code>{PROVISIONAL_WEEKS}W</code> provisional window, dotted = trailing <code>{FLASH_WEEKS}W</code> flash estimate.
-      Regime rules: <em>Stress / Risk-Off</em> when Stress &lt; 25; <em>Expansion (Risk-On)</em> when Composite &ge; 60; <em>Contraction (Headwind)</em> when Composite &lt; 40; otherwise <em>Neutral / Chop</em>.
+      <code>G3 Liquidity = US Net Liq + ECB USD + BOJ USD</code> (Billions of USD), where
+      <code>US Net Liq = WALCL/1000 &minus; WDTGAL/1000 &minus; RRPONTSYD</code> (point-in-time Wednesday levels),
+      <code>ECB USD = (ECBASSETSW/1000) &times; DEXUSEU</code>, and
+      <code>BOJ USD = (JPNASSETS/10) &divide; DEXJPUS</code>.
+      Each pillar uses a consistent <code>252W</code> rolling percentile rank (0–100) across full history:
+      <strong>Impulse (50%)</strong> = G3 26W % ROC;
+      <strong>Quantity (30%)</strong> = G3 Liquidity level;
+      <strong>Stress (20%, inverted)</strong> = equal-weight mean of inverted <code>BAA10Y</code>, <code>NFCI</code>, and <code>DTWEXBGS</code> 26W ROC (all 3 required; zero formula drift).
+      Dashed trailing line marks the <code>{prov_count}</code> most recent week(s) carried forward past the latest monthly BOJ release (<code>{html.escape(boj_last_date)}</code>).
+      Regime rules: <em>Stress / Risk-Off</em> when Stress &lt; 12, or (Stress &lt; 20 &amp; Composite &lt; 50); <em>Expansion (Risk-On)</em> when Composite &ge; 60; <em>Contraction (Headwind)</em> when Composite &lt; 40; otherwise <em>Neutral / Chop</em>.
+      *Tactical watch series (<code>BAMLH0A3HYC</code>, <code>SOFR&minus;DFF</code>) are shown for context only and excluded from the 10-year score.
     </footer>
   </div>
 </body>
@@ -821,22 +937,34 @@ def main() -> None:
     raw_series: Dict[str, pd.Series] = {}
     with requests.Session() as session:
         for series_id in FRED_SERIES:
-            s = fetch_fred_series(session, series_id, api_key)
-            print(f"  {series_id:<14} {len(s):>5} observations")
-            raw_series[series_id] = s
+            try:
+                s = fetch_fred_series(session, series_id, api_key)
+                print(f"  {series_id:<14} {len(s):>5} observations")
+                raw_series[series_id] = s
+            except RuntimeError as exc:
+                if series_id in OPTIONAL_SERIES:
+                    print(f"  {series_id:<14} WARNING: optional fetch failed ({exc})")
+                    raw_series[series_id] = pd.Series(dtype="float64", name=series_id)
+                else:
+                    raise
 
-    df = build_liquidity_dataset(raw_series)
+    df = build_liquidity_dataset(raw_series, check_freshness=True)
+    boj_last_date = raw_series["JPNASSETS"].index.max().strftime("%Y-%m-%d")
+
     export_csv(df, DATA_OUTPUT_PATH)
-    export_html_dashboard(df, HTML_OUTPUT_PATH)
+    export_html_dashboard(df, HTML_OUTPUT_PATH, boj_last_date=boj_last_date)
 
     latest = df.iloc[-1]
     latest_date = df.index[-1].strftime("%Y-%m-%d")
     print(
-        f"\nDone! Latest H.4.1 date: {latest_date} | "
+        f"\nDone! H.4.1: {latest_date} | BOJ: {boj_last_date} | "
         f"Composite: {latest['composite']:.1f}/100 ({latest['regime']}) | "
         f"Impulse: {latest['impulse_score']:.1f} | Qty: {latest['qty_score']:.1f} | "
         f"Stress: {latest['stress_score']:.1f} | "
-        f"Net Liq: ${latest['net_liquidity_bn'] / 1000.0:.3f}T"
+        f"G3 Liq: ${latest['g3_liquidity_bn'] / 1000.0:.2f}T "
+        f"(US ${latest['us_net_liq_bn'] / 1000.0:.2f}T + "
+        f"ECB ${latest['ecb_usd_bn'] / 1000.0:.2f}T + "
+        f"BOJ ${latest['boj_usd_bn'] / 1000.0:.2f}T)"
     )
     print(f"  CSV : {DATA_OUTPUT_PATH}")
     print(f"  HTML: {HTML_OUTPUT_PATH}")
