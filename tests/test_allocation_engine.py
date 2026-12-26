@@ -1,9 +1,13 @@
-"""Unit tests for the V3 Liquidity + Guppy (GMMA) + ROC Allocation Engine & Cockpit."""
+"""Unit tests for the allocation engine, ticket and page calculator."""
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,7 +21,7 @@ import liquidity_engine as le
 def _make_synthetic_liq_and_prices(
     n_weeks: int = 90,
     credit_alarm: bool = True,
-    inflection_score: float = 52.0,
+    is_provisional: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     wed_dates = pd.date_range("2024-01-03", periods=n_weeks, freq="W-WED")
     daily_dates = pd.date_range(
@@ -85,10 +89,10 @@ def _make_synthetic_liq_and_prices(
             "capacity_score": 52.0,
             "plumbing_score": 50.0,
             "impulse_score": 55.0,
-            "inflection_score": inflection_score,
+            "inflection_score": 52.0,
             "stress_score": 50.0,
             "composite": 52.75,
-            "is_provisional": False,
+            "is_provisional": is_provisional,
             "raw_regime": regimes,
             "regime": regimes,
             "regime_weeks": 5,
@@ -102,11 +106,11 @@ def _make_synthetic_liq_and_prices(
 
 
 class TestAllocationEngine(unittest.TestCase):
-    def test_gmma_and_roc_trend_multiplier_scales_bull_vs_bear(self) -> None:
+    def test_v2_40w_sma_halves_downtrend_and_holds_1wk_watch(self) -> None:
         liq, prices = _make_synthetic_liq_and_prices(n_weeks=90, credit_alarm=False)
         liq["regime"] = "Expansion (Risk-On)"
         td = np.arange(len(prices), dtype=float)
-        # Steady uptrend for SPY, steady downtrend for BTC-USD, steady uptrend for GLD/DBC
+        # Steady uptrend for SPY/GLD/DBC, steady downtrend for BTC-USD
         prices["SPY"] = 400.0 * (1.001 ** td)
         prices["BTC-USD"] = 80000.0 * (0.9985 ** td)
         prices["GLD"] = 180.0 * (1.0005 ** td)
@@ -115,56 +119,69 @@ class TestAllocationEngine(unittest.TestCase):
         data = ae.compute_allocation_data(liq, prices)
         last = liq.index[-1]
 
-        self.assertAlmostEqual(data["gmma_order"].loc[last, "SPY"], 1.0, places=4)
-        self.assertAlmostEqual(data["trend_mult"].loc[last, "SPY"], 1.0, places=4)
-        self.assertAlmostEqual(data["gmma_order"].loc[last, "BTC-USD"], 0.0, places=4)
-        self.assertAlmostEqual(data["trend_mult"].loc[last, "BTC-USD"], 0.0, places=4)
-        self.assertAlmostEqual(data["target_weights"].loc[last, "BTC-USD"], 0.0, places=4)
+        self.assertFalse(bool(data["downtrend_2wk"].loc[last, "SPY"]))
+        self.assertTrue(bool(data["downtrend_2wk"].loc[last, "BTC-USD"]))
+        self.assertAlmostEqual(data["target_weights"].loc[last, "SPY"], 0.50, places=4)
+        self.assertAlmostEqual(data["target_weights"].loc[last, "BTC-USD"], 0.125, places=4)
+        self.assertAlmostEqual(data["target_weights"].loc[last, "SHY"], 0.175, places=4)
         self.assertAlmostEqual(data["target_weights"].loc[last].sum(), 1.0, places=6)
 
-    def test_inflection_rescue_upgrades_stress_to_neutral(self) -> None:
-        liq_hi, prices = _make_synthetic_liq_and_prices(n_weeks=70, credit_alarm=False, inflection_score=75.0)
-        liq_hi["regime"] = "Stress / Risk-Off"
-        data_hi = ae.compute_allocation_data(liq_hi, prices)
-        last = liq_hi.index[-1]
-        self.assertTrue(bool(data_hi["inflection_rescued"].loc[last]))
-        self.assertEqual(data_hi["effective_regimes"].loc[last], "Neutral / Chop")
+        # Single week below 40W SMA on SPY must NOT cut weight yet
+        prices_1wk = prices.copy()
+        prices_1wk.loc[last, "SPY"] = 100.0
+        data_1wk = ae.compute_allocation_data(liq, prices_1wk)
+        self.assertFalse(bool(data_1wk["downtrend_2wk"].loc[last, "SPY"]))
+        self.assertAlmostEqual(data_1wk["target_weights"].loc[last, "SPY"], 0.50, places=4)
 
-        liq_lo, _ = _make_synthetic_liq_and_prices(n_weeks=70, credit_alarm=False, inflection_score=65.0)
-        liq_lo["regime"] = "Stress / Risk-Off"
-        data_lo = ae.compute_allocation_data(liq_lo, prices)
-        self.assertFalse(bool(data_lo["inflection_rescued"].loc[last]))
-        self.assertEqual(data_lo["effective_regimes"].loc[last], "Stress / Risk-Off")
+    def test_caution_weights_route_100pct_shy_when_gld_downtrend(self) -> None:
+        base = ae.REGIME_BASE_WEIGHTS["Neutral / Chop"]
 
-    def test_leader_rotation_recycles_cash_only_when_safe(self) -> None:
-        liq_safe, prices = _make_synthetic_liq_and_prices(n_weeks=90, credit_alarm=False)
-        liq_safe["regime"] = "Neutral / Chop"
-        td = np.arange(len(prices), dtype=float)
-        # SPY & GLD roaring bull, BTC & DBC steady bear -> freed BTC/DBC cash rotates into SPY & GLD
-        prices["SPY"] = 400.0 * (1.0012 ** td)
-        prices["GLD"] = 180.0 * (1.0010 ** td)
-        prices["BTC-USD"] = 80000.0 * (0.9980 ** td)
-        prices["DBC"] = 30.0 * (0.9980 ** td)
+        # GLD healthy -> 50% SHY / 50% GLD split
+        caut_ok = ae.compute_caution_weights(base, credit_alarm=True, regime="Neutral / Chop", gld_downtrend=False)
+        self.assertAlmostEqual(sum(caut_ok.values()), 1.0, places=6)
+        self.assertAlmostEqual(caut_ok["SPY"] + caut_ok["BTC-USD"], base["SPY"] + base["BTC-USD"] - 0.10, places=6)
+        self.assertAlmostEqual(caut_ok["SHY"], base["SHY"] + 0.05, places=6)
+        self.assertAlmostEqual(caut_ok["GLD"], base["GLD"] + 0.05, places=6)
 
-        data_safe = ae.compute_allocation_data(liq_safe, prices)
-        last = liq_safe.index[-1]
-        self.assertGreater(data_safe["leader_boosts"].loc[last, "SPY"], 0.0)
-        self.assertGreater(data_safe["leader_boosts"].loc[last, "GLD"], 0.0)
-        self.assertAlmostEqual(data_safe["leader_boosts"].loc[last, "BTC-USD"], 0.0, places=6)
-        self.assertAlmostEqual(data_safe["target_weights"].loc[last].sum(), 1.0, places=6)
+        # GLD in 2W downtrend -> 100% SHY, zero add to GLD
+        caut_down = ae.compute_caution_weights(base, credit_alarm=True, regime="Neutral / Chop", gld_downtrend=True)
+        self.assertAlmostEqual(sum(caut_down.values()), 1.0, places=6)
+        self.assertAlmostEqual(caut_down["SHY"], base["SHY"] + 0.10, places=6)
+        self.assertAlmostEqual(caut_down["GLD"], base["GLD"], places=6)
 
-        # Credit Alarm active -> leader rotation MUST shut off
-        liq_alarm = liq_safe.copy()
-        liq_alarm["credit_alarm"] = True
-        data_alarm = ae.compute_allocation_data(liq_alarm, prices)
-        self.assertAlmostEqual(data_alarm["leader_boosts"].loc[last].sum(), 0.0, places=6)
+        stress_base = ae.REGIME_BASE_WEIGHTS["Stress / Risk-Off"]
+        self.assertEqual(
+            ae.compute_caution_weights(stress_base, credit_alarm=True, regime="Stress / Risk-Off", gld_downtrend=True),
+            stress_base,
+        )
 
-        # Stress regime (with inflection < 70) -> leader rotation MUST shut off
-        liq_stress = liq_safe.copy()
-        liq_stress["regime"] = "Stress / Risk-Off"
-        liq_stress["inflection_score"] = 30.0
-        data_stress = ae.compute_allocation_data(liq_stress, prices)
-        self.assertAlmostEqual(data_stress["leader_boosts"].loc[last].sum(), 0.0, places=6)
+        tiny = {"SPY": 0.04, "BTC-USD": 0.02, "GLD": 0.30, "DBC": 0.14, "SHY": 0.50}
+        tiny_caut = ae.compute_caution_weights(tiny, credit_alarm=True, regime="Contraction (Headwind)", gld_downtrend=True)
+        self.assertAlmostEqual(tiny_caut["SPY"] + tiny_caut["BTC-USD"], 0.0, places=6)
+        self.assertAlmostEqual(tiny_caut["SHY"], 0.56, places=6)
+        self.assertAlmostEqual(tiny_caut["GLD"], 0.30, places=6)
+
+    def test_live_ticket_uses_latest_market_prices_over_stale_walcl(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=60, credit_alarm=True, is_provisional=True)
+        liq["regime"] = "Contraction (Headwind)"
+        # Extend market prices 10 days past the last WALCL date with a sharp SPY jump
+        extra_dates = pd.date_range(liq.index[-1] + pd.Timedelta(days=1), periods=10, freq="D")
+        extra_px = pd.DataFrame(index=extra_dates, columns=ae.ASSET_TICKERS, dtype="float64")
+        for t in ae.ASSET_TICKERS:
+            extra_px[t] = float(prices.loc[liq.index[-1], t])
+        extra_px["SPY"] = 999.0
+        prices_ext = pd.concat([prices.loc[: liq.index[-1]], extra_px])
+
+        data = ae.compute_allocation_data(liq, prices_ext)
+        ticket = ae.build_weekly_action_ticket(liq, data, data_source_note="Live Test")
+        spy_row = next(a for a in ticket["assets"] if a["ticker"] == "SPY")
+
+        self.assertEqual(ticket["macro_as_of_date"], liq.index[-1].strftime("%Y-%m-%d"))
+        self.assertEqual(ticket["market_as_of_date"], extra_dates[-1].strftime("%Y-%m-%d"))
+        self.assertEqual(ticket["macro_lag_days"], 10)
+        self.assertTrue(ticket["macro_is_stale"])
+        self.assertTrue(ticket["is_provisional"])
+        self.assertAlmostEqual(spy_row["price"], 999.0, places=2)
 
     def test_point_in_time_execution_lag_uses_friday_close(self) -> None:
         liq, prices = _make_synthetic_liq_and_prices(n_weeks=55)
@@ -177,30 +194,48 @@ class TestAllocationEngine(unittest.TestCase):
         self.assertAlmostEqual(data["px_sig"].loc[wed, "SPY"], 500.0, places=4)
         self.assertAlmostEqual(data["px_exec"].loc[wed, "SPY"], 525.0, places=4)
 
-    def test_caution_weights_sum_to_one_and_never_negative(self) -> None:
-        base = ae.REGIME_BASE_WEIGHTS["Neutral / Chop"]
-        caut = ae.compute_caution_weights(base, credit_alarm=True, regime="Neutral / Chop")
-        self.assertAlmostEqual(sum(caut.values()), 1.0, places=6)
-        self.assertTrue(all(v >= 0.0 for v in caut.values()))
-        self.assertAlmostEqual(caut["SPY"] + caut["BTC-USD"], base["SPY"] + base["BTC-USD"] - 0.10, places=6)
-        self.assertAlmostEqual(caut["SHY"], base["SHY"] + 0.05, places=6)
-        self.assertAlmostEqual(caut["GLD"], base["GLD"] + 0.05, places=6)
+    def test_sharpe_subtracts_shy_and_sortino_uses_all_weeks(self) -> None:
+        idx = pd.date_range("2024-01-03", periods=10, freq="W-WED")
+        shy_ret = np.full(10, 0.002)
+        spy_ret = np.array([0.0, 0.01, -0.005, 0.012, 0.004, -0.002, 0.008, 0.003, -0.004, 0.006])
+        rets = pd.DataFrame(
+            {
+                "SPY": spy_ret,
+                "BTC-USD": spy_ret,
+                "GLD": spy_ret,
+                "DBC": spy_ret,
+                "SHY": shy_ret,
+            },
+            index=idx,
+        )
+        w = pd.DataFrame([{"SPY": 1.0, "BTC-USD": 0.0, "GLD": 0.0, "DBC": 0.0, "SHY": 0.0}] * 10, index=idx)
+        m = ae._simulate_lump_sum_portfolio(rets, w, rebal_tol=0.15, cost_bps=0.0, rf_returns=rets["SHY"])
 
-        stress_base = ae.REGIME_BASE_WEIGHTS["Stress / Risk-Off"]
-        stress_caut = ae.compute_caution_weights(stress_base, credit_alarm=True, regime="Stress / Risk-Off")
-        self.assertEqual(stress_caut, stress_base)
+        ex = pd.Series(spy_ret[1:] - shy_ret[1:])
+        expected_sharpe = (ex.mean() / ex.std()) * np.sqrt(52.0)
+        expected_down = np.sqrt(np.mean(np.minimum(ex.values, 0.0) ** 2))
+        expected_sortino = (ex.mean() / expected_down) * np.sqrt(52.0)
 
-        tiny = {"SPY": 0.04, "BTC-USD": 0.02, "GLD": 0.30, "DBC": 0.14, "SHY": 0.50}
-        tiny_caut = ae.compute_caution_weights(tiny, credit_alarm=True, regime="Contraction (Headwind)")
-        self.assertAlmostEqual(tiny_caut["SPY"] + tiny_caut["BTC-USD"], 0.0, places=6)
-        self.assertAlmostEqual(sum(tiny_caut.values()), 1.0, places=6)
+        self.assertAlmostEqual(m["sharpe"], round(float(expected_sharpe), 2), places=2)
+        self.assertAlmostEqual(m["sortino"], round(float(expected_sortino), 2), places=2)
 
-    def test_backtest_metrics_and_active_dca(self) -> None:
+    def test_dynamic_winner_picks_highest_sharpe_not_row_zero(self) -> None:
+        rows = [
+            {"name": "First", "sharpe": 0.90, "max_dd_pct": -15.0},
+            {"name": "Second", "sharpe": 1.45, "max_dd_pct": -12.0},
+            {"name": "Third", "sharpe": 1.45, "max_dd_pct": -8.0},
+        ]
+        marked = ae._mark_dynamic_winner(rows)
+        self.assertFalse(marked[0]["is_winner"])
+        self.assertFalse(marked[1]["is_winner"])
+        self.assertTrue(marked[2]["is_winner"])
+
+    def test_backtest_metrics_ablation_and_stress_checks(self) -> None:
         liq, prices = _make_synthetic_liq_and_prices(n_weeks=90)
         alloc_data = ae.compute_allocation_data(liq, prices)
         bt = ae.run_point_in_time_backtest(liq, alloc_data)
 
-        for key in ("static", "dynamic", "v2_sma40", "pure_gmma_roc"):
+        for key in ("static", "dynamic", "dynamic_no_caution", "pure_sma40", "legacy_v3"):
             m = bt[key]
             self.assertTrue(np.isfinite(m["cagr_pct"]))
             self.assertTrue(np.isfinite(m["sharpe"]))
@@ -211,12 +246,16 @@ class TestAllocationEngine(unittest.TestCase):
             self.assertGreater(m["equity_curve"].iloc[-1], 0.0)
 
         self.assertEqual(len(bt["model_comparison"]), 4)
-        self.assertGreater(bt["dca_active"]["ending_value"], 0.0)
-        self.assertGreaterEqual(bt["dca_active"]["rebal_events"], 0)
+        self.assertEqual(sum(1 for r in bt["model_comparison"] if r["is_winner"]), 1)
+        self.assertIn("dca_static_rebal", bt)
+        self.assertIn("dca_static_bh", bt)
+        self.assertIn("high_friction_50bps", bt["stress_checks"])
+        self.assertIn("ex_btc", bt["stress_checks"])
         self.assertGreater(len(bt["regime_matrix"]), 0)
 
-    def test_fetch_market_prices_falls_back_to_cache_on_error(self) -> None:
+    def test_fetch_market_prices_cache_freshness_wall(self) -> None:
         _, prices = _make_synthetic_liq_and_prices(n_weeks=30)
+        cache_last = prices.index.max()
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_path = Path(tmpdir) / "market_prices.csv"
             prices.to_csv(cache_path, index_label="date", date_format="%Y-%m-%d")
@@ -227,19 +266,33 @@ class TestAllocationEngine(unittest.TestCase):
             mock_resp.ok = False
             mock_session.get.return_value = mock_resp
 
+            # Fresh cache (3d old) succeeds with fallback note
             with patch("allocation_engine.time.sleep"):
                 loaded, note = ae.fetch_market_prices(
                     tickers=ae.ASSET_TICKERS,
                     cache_path=cache_path,
                     session=mock_session,
+                    as_of_date=cache_last + pd.Timedelta(days=3),
                 )
             self.assertEqual(len(loaded), len(prices))
             self.assertIn("cache", note.lower())
 
-    def test_fetch_move_series_falls_back_to_cache_and_empty(self) -> None:
+            # Stale cache (20d old) fails loudly
+            with patch("allocation_engine.time.sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ae.fetch_market_prices(
+                        tickers=ae.ASSET_TICKERS,
+                        cache_path=cache_path,
+                        session=mock_session,
+                        as_of_date=cache_last + pd.Timedelta(days=20),
+                    )
+            self.assertIn("stale", str(ctx.exception).lower())
+
+    def test_fetch_move_series_cache_freshness_wall(self) -> None:
         idx = pd.date_range("2025-01-01", periods=10, freq="B")
         move_df = pd.DataFrame({"move": 85.0 + np.arange(10, dtype=float)}, index=idx)
         move_df.index.name = "date"
+        last_ts = idx.max()
 
         mock_session = MagicMock()
         mock_resp = MagicMock()
@@ -250,20 +303,36 @@ class TestAllocationEngine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_path = Path(tmpdir) / "move_history.csv"
             move_df.to_csv(cache_path, index_label="date", date_format="%Y-%m-%d")
+
             with patch("allocation_engine.time.sleep"):
-                loaded, note = ae.fetch_move_series(cache_path=cache_path, session=mock_session)
+                loaded, note = ae.fetch_move_series(
+                    cache_path=cache_path,
+                    session=mock_session,
+                    as_of_date=last_ts + pd.Timedelta(days=2),
+                )
             self.assertEqual(len(loaded), 10)
             self.assertIn("cached", note.lower())
 
-            empty_cache = Path(tmpdir) / "missing_move.csv"
+            # Stale cache (>10d old) returns empty Series for clean full DGS10 fallback
             with patch("allocation_engine.time.sleep"):
-                empty_s, fb_note = ae.fetch_move_series(cache_path=empty_cache, session=mock_session)
-            self.assertTrue(empty_s.empty)
-            self.assertIn("fallback", fb_note.lower())
+                stale_s, stale_note = ae.fetch_move_series(
+                    cache_path=cache_path,
+                    session=mock_session,
+                    as_of_date=last_ts + pd.Timedelta(days=25),
+                )
+            self.assertTrue(stale_s.empty)
+            self.assertIn("fallback", stale_note.lower())
 
-    def test_dashboard_html_renders_cockpit_and_calculator(self) -> None:
-        liq, prices = _make_synthetic_liq_and_prices(n_weeks=90)
-        alloc_data = ae.compute_allocation_data(liq, prices)
+    def test_dashboard_html_has_safe_defaults_and_plain_labels(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=90, credit_alarm=True, is_provisional=True)
+        extra_dates = pd.date_range(liq.index[-1] + pd.Timedelta(days=1), periods=11, freq="D")
+        extra_px = pd.DataFrame(
+            {t: float(prices.loc[liq.index[-1], t]) for t in ae.ASSET_TICKERS},
+            index=extra_dates,
+        )
+        prices_ext = pd.concat([prices.loc[: liq.index[-1]], extra_px])
+
+        alloc_data = ae.compute_allocation_data(liq, prices_ext)
         bt = ae.run_point_in_time_backtest(liq, alloc_data)
         ticket = ae.build_weekly_action_ticket(liq, alloc_data, data_source_note="Synthetic Test")
         bundle = {"ticket": ticket, "backtest": bt, "data_source_note": "Synthetic Test"}
@@ -273,16 +342,149 @@ class TestAllocationEngine(unittest.TestCase):
             le.export_html_dashboard(liq, output_path=out_html, boj_last_date="2025-07-31", allocation_bundle=bundle)
             content = out_html.read_text(encoding="utf-8")
 
-        self.assertIn("Global Liquidity &amp; Capital Allocation Cockpit", content)
-        self.assertIn("Guppy + ROC Signal", content)
-        self.assertIn("Strategy Ablation: Why Liquidity + Guppy + ROC?", content)
-        self.assertIn("deposit-input", content)
-        self.assertIn("caution-toggle", content)
-        self.assertIn("CREDIT ALARM ACTIVE", content)
-        self.assertIn("10-Year Point-in-Time Historical Proof", content)
-        self.assertIn("13-Week Forward Return Matrix", content)
-        self.assertNotIn("Avoid Tax Drag", content)
-        self.assertNotIn("taxable-friendly", content.lower())
+        for text in ("Oldest price:", "Backtest, not proof", "Without Bitcoin", "After 24% tax", "Howell-inspired",
+                     "Short Treasuries", "I updated these numbers today", "experimental"):
+            self.assertIn(text, content)
+        for text in ("Historical Proof", "Winner", "T-Bills", "Legacy V3", "V2 ", "Live Price"):
+            self.assertNotIn(text, content)
+        # No order may exist in the page before the browser has run its checks
+        self.assertNotRegex(content, r">\s*(Buy|Sell) \$")
+
+    def _ticket(self, liq, prices, as_of=None):
+        data = ae.compute_allocation_data(liq, prices)
+        return ae.build_weekly_action_ticket(liq, data, as_of_date=as_of)
+
+    def test_old_stock_price_blocks_orders_even_when_bitcoin_is_fresh(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=60)
+        last = prices.index[-1]
+        self.assertEqual(self._ticket(liq, prices, last)["block_reasons"], [])
+        prices.loc[last - pd.Timedelta(days=4):, "SPY"] = np.nan  # SPY now 5 days old, BTC current
+        ticket = self._ticket(liq, prices, last)
+        self.assertEqual(len(ticket["block_reasons"]), 1)
+        self.assertIn("SPY", ticket["block_reasons"][0])
+        self.assertIn("BLOCKED", ticket["action_status"])
+        self.assertEqual(ticket["oldest_price_date"], (last - pd.Timedelta(days=5)).strftime("%Y-%m-%d"))
+
+    def test_trend_confirms_only_on_wednesday_closes(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=60, credit_alarm=False)
+        last = liq.index[-1]
+        prices["SPY"] = 400.0 * (1.001 ** np.arange(len(prices)))
+        prices.loc[last:, "SPY"] = 100.0  # below average from the last H.4.1 Wednesday onward
+        flag = lambda p: next(a for a in self._ticket(liq, p)["assets"] if a["ticker"] == "SPY")["downtrend_2wk"]
+        for days in range(1, 8):  # Thursday to the next Wednesday, which is not finished yet
+            self.assertFalse(flag(prices.loc[: last + pd.Timedelta(days=days)]), days)
+        extra = prices.iloc[[-1]].copy()
+        extra.index = [last + pd.Timedelta(days=8)]
+        self.assertTrue(flag(pd.concat([prices.loc[: last + pd.Timedelta(days=7)], extra])))
+
+    def test_single_asset_limit_triggers_rebalance(self) -> None:
+        tgt = np.array([0.159, 0.016, 0.125, 0.075, 0.625])
+        cur = np.array([0.159, 0.160, 0.125, 0.075, 0.481])
+        self.assertTrue(ae.needs_rebalance(cur, tgt, 0.15))
+        self.assertFalse(ae.needs_rebalance(cur, tgt, 0.15, use_asset_limit=False))
+        near = np.array([0.159, 0.060, 0.125, 0.075, 0.581])  # over 2x target but under +5 points
+        self.assertFalse(ae.needs_rebalance(near, tgt, 0.15))
+
+    def test_tax_reduces_return_only_when_gains_are_realized(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=90)
+        idx = liq.index
+        rets = prices.loc[idx].pct_change().fillna(0.0)
+        hold = pd.DataFrame([{"SPY": 1.0, "BTC-USD": 0.0, "GLD": 0.0, "DBC": 0.0, "SHY": 0.0}] * 90, index=idx)
+        sim = lambda w, r: ae._simulate_lump_sum_portfolio(rets, w, 0.15, 0.0, tax_rate=r)["equity_curve"].iloc[-1]
+        self.assertAlmostEqual(sim(hold, 0.24), sim(hold, 0.0), places=8)
+        switch = hold.copy()
+        switch.loc[idx[60]:, ["SPY", "SHY"]] = [0.0, 1.0]
+        gain = (1 + rets["SPY"].iloc[1:61]).prod() * 100 - 100
+        self.assertGreater(gain, 0)
+        after = (1 + rets["SHY"].iloc[61:]).prod()
+        year_end = max(i for i in range(60, 90) if idx[i].year == idx[60].year)
+        self.assertAlmostEqual(sim(switch, 0.0) - sim(switch, 0.24),
+                               gain * 0.24 * (1 + rets["SHY"].iloc[year_end + 1:]).prod(), places=6)
+        self.assertGreater(after, 0)
+
+    def test_ticket_log_appends_every_ticket(self) -> None:
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=60)
+        ticket = self._ticket(liq, prices)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "ticket_log.csv"
+            ae.append_ticket_log(ticket, "2026-01-01 23:00", path)
+            ae.append_ticket_log(ticket, "2026-01-08 23:00", path)
+            log = pd.read_csv(path)
+        self.assertEqual(len(log), 2)
+        cols = [c for c in log.columns if c.endswith("_target_pct")]
+        self.assertAlmostEqual(float(log.loc[0, cols].sum()), 100.0, places=1)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js not installed")
+    def test_page_calculator(self) -> None:
+        """Run the page's real script: block, confirm, sell-limit, do-nothing and no-repeat rules."""
+        liq, prices = _make_synthetic_liq_and_prices(n_weeks=60)
+        ticket = self._ticket(liq, prices)
+        for a, w in zip(ticket["assets"], (0.159, 0.016, 0.125, 0.075, 0.625)):
+            a["target_weight"] = a["caution_weight"] = w
+
+        def run(block=(), built=None, **kw):
+            ticket["block_reasons"] = list(block)
+            _, script = le._render_action_and_calculator_section(
+                {"ticket": ticket}, built or datetime.now(timezone.utc))
+            js = script.replace("<script>", "").replace("</script>", "")
+            out = subprocess.run(["node", "-e", _NODE_HARNESS], input=json.dumps({"js": js, **kw}),
+                                 capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return json.loads(out.stdout)
+
+        on_target = [15900, 1600, 12500, 7500, 62500]
+        r = run(h=on_target, cash=0, confirm=True)
+        self.assertEqual(r["title"], "Today: do nothing")
+        self.assertTrue(r["doneDisabled"])
+
+        r = run(h=on_target, cash=1000, confirm=False)
+        self.assertIn("tick the box", r["title"])
+        self.assertNotRegex(r["title"] + r["orders"], "BUY|SELL|Buy|Sell")
+
+        r = run(h=on_target, cash=1000, confirm=True, done=True)
+        self.assertIn("BUY", r["title"])
+        self.assertNotIn("SELL", r["title"])
+        self.assertEqual(r["afterDone"], "Today: do nothing")
+        self.assertAlmostEqual(r["totalAfter"], 101000, delta=0.1)
+
+        r = run(h=[15900, 16000, 12500, 7500, 48100], cash=0, confirm=True, done=True)
+        self.assertIn("SELL BTC-USD $14,400", r["title"])
+        self.assertIn("BUY SHY $14,400", r["title"])
+        self.assertEqual(r["afterDone"], "Today: do nothing")
+
+        old = datetime.now(timezone.utc) - timedelta(days=8)
+        for blocked in (run(h=on_target, cash=1000, confirm=True, built=old),
+                        run(h=on_target, cash=1000, confirm=True, block=["SPY price is 9 days old"])):
+            self.assertEqual(blocked["title"], "Do not trade from this page")
+            self.assertTrue(blocked["doneDisabled"])
+            self.assertNotRegex(blocked["orders"], "Buy|Sell")
+
+        r = run(h=on_target, cash=1000, saved="2020-01-01")  # confirmed on an earlier day
+        self.assertIn("tick the box", r["title"])
+        self.assertIn("Fix a number", run(h=[-5, 0, 0, 0, 0], cash=0, confirm=True)["title"])
+
+
+_NODE_HARNESS = r"""
+const inp = JSON.parse(require("fs").readFileSync(0, "utf8")), E = {}, ids = ["spy", "btc_usd", "gld", "dbc", "shy"];
+const $ = function(id) { return E[id] = E[id] || { value: "0", L: {}, addEventListener(n, f) { this.L[n] = f; } }; };
+let store = inp.saved ? JSON.stringify({ confirmedOn: inp.saved }) : null;
+global.localStorage = { getItem: function() { return store; }, setItem: function(_k, v) { store = v; } };
+global.document = { getElementById: $, addEventListener() {}, querySelectorAll: function() { return []; } };
+global.setInterval = function() {};
+$("caution-toggle").checked = true;
+ids.forEach(function(k, i) { $("holding-" + k).value = String(inp.h[i]); });
+$("deposit-input").value = String(inp.cash);
+eval(inp.js);
+if (inp.confirm) { $("confirm-toggle").checked = true; $("confirm-toggle").L.change(); }
+const r = { title: $("today-title").textContent, doneDisabled: $("done-btn").disabled,
+  orders: ids.map(function(k) { return $("trade-order-" + k).textContent; }).join("|") };
+if (inp.done) {
+  $("done-btn").L.click();
+  r.afterDone = $("today-title").textContent;
+  r.totalAfter = ids.reduce(function(a, k) { return a + Number($("holding-" + k).value); }, 0);
+}
+console.log(JSON.stringify(r));
+"""
 
 
 if __name__ == "__main__":

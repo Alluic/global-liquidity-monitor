@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -41,7 +41,7 @@ def _make_synthetic_raw(n_weeks: int = 120) -> dict[str, pd.Series]:
 class TestLiquidityEngine(unittest.TestCase):
     def test_unit_conversions_and_g3_sum(self) -> None:
         raw = _make_synthetic_raw(n_weeks=90)
-        df = le.build_liquidity_dataset(raw, check_freshness=True)
+        df = le.build_liquidity_dataset(raw, check_freshness=True, apply_publication_lags=False)
         row = df.iloc[-1]
 
         expected_fed = (7_000_000.0 + 89 * 1000.0) / 1000.0
@@ -55,7 +55,23 @@ class TestLiquidityEngine(unittest.TestCase):
         self.assertAlmostEqual(row["boj_usd_bn"], expected_boj, places=2)
         self.assertAlmostEqual(row["g3_liquidity_bn"], expected_g3, places=2)
 
-    def test_howell_composite_weights_and_pillars(self) -> None:
+    def test_publication_lags_shift_series_forward(self) -> None:
+        raw = _make_synthetic_raw(n_weeks=100)
+        dates = raw["WALCL"].index
+        # Make JPNASSETS, WRMFNS, and DTWEXBGS strictly rising so shifted values are strictly lower
+        t = np.arange(len(dates), dtype=float)
+        raw["JPNASSETS"] = pd.Series(6_000_000.0 + t * 50_000.0, index=dates)
+        raw["WRMFNS"] = pd.Series(2_500.0 + t * 25.0, index=dates)
+        raw["DTWEXBGS"] = pd.Series(100.0 + t * 0.5, index=dates)
+
+        df_nolag = le.build_liquidity_dataset(raw, check_freshness=True, apply_publication_lags=False)
+        df_lag = le.build_liquidity_dataset(raw, check_freshness=True, apply_publication_lags=True)
+
+        self.assertLess(float(df_lag["boj_usd_bn"].iloc[-1]), float(df_nolag["boj_usd_bn"].iloc[-1]))
+        self.assertLess(float(df_lag["mmf_shadow_bn"].iloc[-1]), float(df_nolag["mmf_shadow_bn"].iloc[-1]))
+        self.assertLess(float(df_lag["broad_usd"].iloc[-1]), float(df_nolag["broad_usd"].iloc[-1]))
+
+    def test_howell_composite_weights_and_no_move_splicing(self) -> None:
         raw = _make_synthetic_raw(n_weeks=120)
         dates = raw["WALCL"].index
         move_s = pd.Series(90.0 + 15.0 * np.sin(np.arange(len(dates)) / 5.0), index=dates, name="move")
@@ -69,6 +85,7 @@ class TestLiquidityEngine(unittest.TestCase):
             + 0.35 * row["capacity_score"]
             + 0.25 * row["plumbing_score"]
         )
+        self.assertEqual(df_mv.attrs.get("move_source"), "^MOVE")
         self.assertAlmostEqual(row["shadow_monetary_base_bn"], expected_smb, places=2)
         self.assertAlmostEqual(row["collateral_mult"], expected_cm, places=6)
         self.assertAlmostEqual(row["composite"], expected_comp, places=6)
@@ -76,12 +93,22 @@ class TestLiquidityEngine(unittest.TestCase):
         self.assertAlmostEqual(row["impulse_score"], row["smb_score"], places=6)
         self.assertAlmostEqual(row["stress_score"], row["plumbing_score"], places=6)
 
-        # Without ^MOVE, seamlessly falls back to 20D realized DGS10 yield vol
+        # Without ^MOVE, switches across the ENTIRE series to 20D realized DGS10 yield vol
         df_fb = le.build_liquidity_dataset(raw, check_freshness=True, move_series=None)
-        fb_row = df_fb.iloc[-1]
-        self.assertGreater(fb_row["dgs10_vol_bps"], 0.0)
-        self.assertAlmostEqual(fb_row["move_index"], fb_row["dgs10_vol_bps"], places=6)
-        self.assertTrue(np.isfinite(fb_row["composite"]))
+        self.assertEqual(df_fb.attrs.get("move_source"), "DGS10 20D Vol (Full Fallback)")
+        np.testing.assert_allclose(df_fb["move_index"].values, df_fb["dgs10_vol_bps"].values, rtol=1e-6, atol=1e-6)
+
+        # Stale ^MOVE tail (missing last 5 weeks) MUST NOT splice scales — falls back fully to DGS10 vol
+        move_stale = move_s.iloc[:-5]
+        df_stale = le.build_liquidity_dataset(raw, check_freshness=True, move_series=move_stale)
+        self.assertEqual(df_stale.attrs.get("move_source"), "DGS10 20D Vol (Full Fallback)")
+        np.testing.assert_allclose(df_stale["move_index"].values, df_stale["dgs10_vol_bps"].values, rtol=1e-6, atol=1e-6)
+
+        # Partial ^MOVE coverage (<90%) MUST NOT splice scales — falls back fully to DGS10 vol
+        move_partial = move_s.iloc[-50:]
+        df_partial = le.build_liquidity_dataset(raw, check_freshness=True, move_series=move_partial)
+        self.assertEqual(df_partial.attrs.get("move_source"), "DGS10 20D Vol (Full Fallback)")
+        np.testing.assert_allclose(df_partial["move_index"].values, df_partial["dgs10_vol_bps"].values, rtol=1e-6, atol=1e-6)
 
     def test_rolling_percentile_rank_ties_nans_invert(self) -> None:
         s = pd.Series([10.0, 20.0, np.nan, 20.0, 30.0])
@@ -135,22 +162,14 @@ class TestLiquidityEngine(unittest.TestCase):
             index=dates,
         )
         out = le.classify_confirmed_regimes(test_df)
-        # W0: init Expansion
         self.assertEqual(out["regime"].iloc[0], "Expansion (Risk-On)")
-        # W1: 57 stays Expansion via hysteresis deadband (>=55)
         self.assertEqual(out["regime"].iloc[1], "Expansion (Risk-On)")
-        # W2: 50 is 1st week below 55 -> NOT flipped yet (anti-whipsaw)
         self.assertEqual(out["regime"].iloc[2], "Expansion (Risk-On)")
-        # W3: rebounds to 62 -> still Expansion, zero whipsaw
         self.assertEqual(out["regime"].iloc[3], "Expansion (Risk-On)")
-        # W4: 35 is 1st week Contraction -> still Expansion
         self.assertEqual(out["regime"].iloc[4], "Expansion (Risk-On)")
-        # W5: 35 is 2nd consecutive week Contraction -> CONFIRMED flip
         self.assertEqual(out["regime"].iloc[5], "Contraction (Headwind)")
         self.assertTrue(bool(out["regime_changed"].iloc[5]))
-        # W6: 42 stays Contraction via hysteresis deadband (<45)
         self.assertEqual(out["regime"].iloc[6], "Contraction (Headwind)")
-        # W8: acute stress < 12 -> IMMEDIATE Stress / Risk-Off on week 1
         self.assertEqual(out["regime"].iloc[8], "Stress / Risk-Off")
         self.assertTrue(bool(out["regime_changed"].iloc[8]))
 
@@ -162,7 +181,7 @@ class TestLiquidityEngine(unittest.TestCase):
 
         raw_high_sofr = _make_synthetic_raw(n_weeks=90)
         raw_high_sofr["SOFR"] = pd.Series(4.70, index=raw_high_sofr["WALCL"].index)
-        raw_high_sofr["DFF"] = pd.Series(4.50, index=raw_high_sofr["WALCL"].index)  # +20 bps
+        raw_high_sofr["DFF"] = pd.Series(4.50, index=raw_high_sofr["WALCL"].index)
         df_sofr = le.build_liquidity_dataset(raw_high_sofr, check_freshness=True)
         self.assertTrue(bool(df_sofr["credit_alarm"].iloc[-1]))
 
@@ -173,11 +192,20 @@ class TestLiquidityEngine(unittest.TestCase):
         df_miss = le.build_liquidity_dataset(raw_missing, check_freshness=True)
         self.assertFalse(bool(df_miss["credit_alarm"].iloc[-1]))
 
-    def test_validate_freshness_fails_loudly_on_stale_series(self) -> None:
+    def test_validate_freshness_fails_loudly_on_stale_series_and_walcl_clock(self) -> None:
         raw = _make_synthetic_raw(n_weeks=40)
-        raw["BAA10Y"] = raw["BAA10Y"].iloc[:-5]
+        walcl_last = raw["WALCL"].index.max()
+
+        # Wall-clock check: 10d passes (holiday tolerance), 20d fails loudly
+        le.validate_freshness(raw, as_of_date=walcl_last + pd.Timedelta(days=10))
+        with self.assertRaises(RuntimeError) as ctx_clk:
+            le.validate_freshness(raw, as_of_date=walcl_last + pd.Timedelta(days=20))
+        self.assertIn("WALCL", str(ctx_clk.exception))
+
+        raw_baa = _make_synthetic_raw(n_weeks=40)
+        raw_baa["BAA10Y"] = raw_baa["BAA10Y"].iloc[:-5]
         with self.assertRaises(RuntimeError) as ctx:
-            le.validate_freshness(raw)
+            le.validate_freshness(raw_baa)
         self.assertIn("BAA10Y", str(ctx.exception))
 
         raw_dgs10 = _make_synthetic_raw(n_weeks=40)
@@ -192,13 +220,12 @@ class TestLiquidityEngine(unittest.TestCase):
             le.validate_freshness(raw_boj)
         self.assertIn("JPNASSETS", str(ctx2.exception))
 
-        # WRMFNS lagged-weekly tolerance: 3 weeks (21d) passes, 6 weeks (42d) fails
         raw_mmf_ok = _make_synthetic_raw(n_weeks=40)
-        raw_mmf_ok["WRMFNS"] = raw_mmf_ok["WRMFNS"].iloc[:-3]
+        raw_mmf_ok["WRMFNS"] = raw_mmf_ok["WRMFNS"].iloc[:-8]
         le.validate_freshness(raw_mmf_ok)
 
         raw_mmf_stale = _make_synthetic_raw(n_weeks=40)
-        raw_mmf_stale["WRMFNS"] = raw_mmf_stale["WRMFNS"].iloc[:-6]
+        raw_mmf_stale["WRMFNS"] = raw_mmf_stale["WRMFNS"].iloc[:-10]
         with self.assertRaises(RuntimeError) as ctx3:
             le.validate_freshness(raw_mmf_stale)
         self.assertIn("WRMFNS", str(ctx3.exception))
@@ -210,10 +237,22 @@ class TestLiquidityEngine(unittest.TestCase):
                 le.validate_freshness(raw_stale)
             self.assertIn(sid, str(ctx_w.exception))
 
-    def test_provisional_flag_follows_boj_last_date(self) -> None:
+    def test_h6_calendar_matches_real_releases_and_never_trips_freshness(self) -> None:
+        # (observation, release) pairs seen on FRED
+        for obs, released in (("2026-10-05", "2026-10-27"), ("2026-11-30", "2026-12-22"), ("2026-03-02", "2026-03-24")):
+            got = le.h6_available_dates(pd.DatetimeIndex([obs]))[0]
+            self.assertEqual(got, pd.Timestamp(released))
+        obs = pd.date_range("2021-02-01", "2030-12-30", freq="W-MON")
+        avail = le.h6_available_dates(obs)
+        self.assertTrue(avail.is_monotonic_increasing)
+        for wed in pd.date_range("2021-04-07", "2030-11-27", freq="W-WED"):
+            age = (wed - obs[avail <= wed].max()).days
+            self.assertLessEqual(age, le.MAX_LAGGED_WEEKLY_STALE_DAYS)
+
+    def test_provisional_flag_follows_unshifted_boj_last_date(self) -> None:
         raw = _make_synthetic_raw(n_weeks=90)
         raw["JPNASSETS"] = raw["JPNASSETS"].iloc[:-3]
-        df = le.build_liquidity_dataset(raw, check_freshness=True)
+        df = le.build_liquidity_dataset(raw, check_freshness=True, apply_publication_lags=True)
         self.assertEqual(int(df["is_provisional"].sum()), 3)
         self.assertTrue(bool(df["is_provisional"].iloc[-1]))
         self.assertFalse(bool(df["is_provisional"].iloc[-4]))
@@ -230,6 +269,24 @@ class TestLiquidityEngine(unittest.TestCase):
             le.fetch_fred_series(mock_session, "WALCL", secret_key)
         self.assertNotIn(secret_key, str(ctx.exception))
         self.assertIn("403", str(ctx.exception))
+
+    def test_main_propagates_allocation_failure(self) -> None:
+        raw = _make_synthetic_raw(n_weeks=90)
+        walcl_last = raw["WALCL"].index.max()
+
+        with (
+            patch.object(le, "get_api_key", return_value="dummy"),
+            patch.object(le, "fetch_fred_series", side_effect=lambda _s, sid, _k: raw[sid]),
+            patch.object(le, "export_csv"),
+            patch.object(le, "export_html_dashboard") as mock_html,
+            patch("allocation_engine.fetch_move_series", return_value=(pd.Series(dtype="float64"), "Fallback")),
+            patch("allocation_engine.fetch_market_prices", side_effect=RuntimeError("Yahoo down")),
+            patch("liquidity_engine.pd.Timestamp.now", return_value=walcl_last),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                le.main()
+            self.assertIn("Yahoo down", str(ctx.exception))
+            mock_html.assert_not_called()
 
 
 if __name__ == "__main__":

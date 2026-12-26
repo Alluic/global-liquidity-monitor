@@ -40,7 +40,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/liquidity_history.csv data/market_prices.csv data/move_history.csv data/allocation_history.csv docs/index.html
+          git add data/liquidity_history.csv data/market_prices.csv data/move_history.csv data/allocation_history.csv data/ticket_log.csv docs/index.html
           if git diff --staged --quiet; then
             echo "No changes to commit."
           else

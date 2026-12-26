@@ -1,25 +1,19 @@
-"""V3 Drawdown-First Capital Allocation & Point-in-Time Backtest Engine.
+"""Allocation engine: weekly target weights, action ticket and backtest.
 
-Pairs the Howell Balance-Sheet Capacity Regime signal from `liquidity_engine.py` with:
-  - Weekly Guppy Multiple Moving Average Ribbon (GMMA: 6 short + 6 long EMAs)
-  - Multi-horizon Rate of Change / Momentum (13W & 26W ROC)
-  - 3M Liquidity Inflection Rescue (upgrades Stress -> Neutral when 3M ROC >= 70 pct)
-  - Top-2 Relative Momentum Leader Rotation (recycles 50% of broken-asset cash
-    into full-bull leaders during Expansion/Neutral when Credit Alarm is inactive)
+Combines the Howell-inspired liquidity regime from `liquidity_engine.py` with:
+  - 40-week average trend check: an asset's target is halved into SHY after two
+    consecutive WEDNESDAY closes at or below the average (live and backtest alike)
+  - Experimental Credit Alarm: trims up to 10 points from SPY + BTC-USD into SHY
+    (half to GLD when gold is not falling)
+  - One rebalance rule: rebalance fully when the whole portfolio is 15% or more off
+    target, OR any single asset is above twice its target and 5+ points over it
 
-Portfolio universe:
-  - SPY     : Equities (Core Growth)
-  - BTC-USD : Crypto (High-Beta Liquidity)
-  - GLD     : Gold (Monetary Hedge)
-  - DBC     : Commodities (Inflation / Real Assets)
-  - SHY     : Cash / T-Bills (Dry Powder)
+Assets: SPY (stocks), BTC-USD (Bitcoin), GLD (gold), DBC (commodities), SHY (1-3 year
+US Treasuries; not T-bills, so it can lose a little).
 
-Execution discipline:
-  - Macro & technical signals are observed on H.4.1 Wednesdays (released Thu 4:30pm ET).
-  - Backtest execution uses Friday closes (Wednesday + 2 calendar days, ffilled)
-    with zero look-ahead bias and 10 bps one-way trading friction per rebalance.
-  - Tax-agnostic active rebalancing uses a 10% L1/2 portfolio drift tolerance.
-  - Zero extra pip dependencies beyond pandas, numpy, requests, plotly.
+Backtest timing: Wednesday signal, Friday close execution, 10 bps one-way cost.
+Later revisions to Chicago Fed NFCI data are not modeled. The rules were chosen on the
+same history that scores them, so treat results as a backtest, not proof.
 """
 
 from __future__ import annotations
@@ -36,11 +30,11 @@ import requests
 from plotly.subplots import make_subplots
 
 ASSET_CONFIG: Dict[str, Dict[str, str]] = {
-    "SPY": {"label": "Equities", "role": "Core Growth"},
-    "BTC-USD": {"label": "Crypto", "role": "High-Beta Liquidity"},
-    "GLD": {"label": "Gold", "role": "Monetary Hedge"},
-    "DBC": {"label": "Commodities", "role": "Inflation / Real Assets"},
-    "SHY": {"label": "Cash / T-Bills", "role": "Dry Powder"},
+    "SPY": {"label": "Stocks", "role": "US shares"},
+    "BTC-USD": {"label": "Bitcoin", "role": "Highest risk"},
+    "GLD": {"label": "Gold", "role": "Hedge"},
+    "DBC": {"label": "Commodities", "role": "Inflation hedge"},
+    "SHY": {"label": "Short Treasuries", "role": "1-3 year, low risk"},
 }
 
 ASSET_TICKERS: List[str] = list(ASSET_CONFIG.keys())
@@ -98,6 +92,7 @@ MARKET_PRICES_PATH = Path("data") / "market_prices.csv"
 MOVE_HISTORY_PATH = Path("data") / "move_history.csv"
 MOVE_TICKER = "^MOVE"
 ALLOCATION_HISTORY_PATH = Path("data") / "allocation_history.csv"
+TICKET_LOG_PATH = Path("data") / "ticket_log.csv"
 
 YAHOO_CHART_HOSTS: Tuple[str, ...] = (
     "https://query1.finance.yahoo.com/v8/finance/chart",
@@ -106,29 +101,47 @@ YAHOO_CHART_HOSTS: Tuple[str, ...] = (
 MARKET_START_DATE = "2015-01-01"
 REQUEST_TIMEOUT_SEC = 20
 MAX_RETRIES_PER_HOST = 2
+MAX_MARKET_CACHE_STALE_DAYS = 10
+WALCL_WARN_STALE_DAYS = 9
+MAX_PRICE_AGE_DAYS = 4   # Orders are blocked if any asset price is older than this at build time
+MAX_PAGE_AGE_DAYS = 7    # Orders are blocked in the browser once the page is older than this
 
-# Weekly Guppy Multiple Moving Average (GMMA) & ROC Momentum parameters
+# Legacy V3 Weekly Guppy Multiple Moving Average (GMMA) & ROC parameters (ablation only)
 GMMA_SHORT_SPANS: Tuple[int, ...] = (3, 5, 8, 10, 12, 15)
 GMMA_LONG_SPANS: Tuple[int, ...] = (30, 35, 40, 45, 50, 60)
 GMMA_ALL_SPANS: Tuple[int, ...] = GMMA_SHORT_SPANS + GMMA_LONG_SPANS
 ROC_SHORT_WEEKS = 13
 ROC_LONG_WEEKS = 26
 VOL_LOOKBACK_WEEKS = 26
-
-INFLECTION_RESCUE_THRESHOLD = 70.0
 LEADER_MULT_THRESHOLD = 0.85
 LEADER_REDEPLOY_FRAC = 0.50
 LEADER_CAP_ADD = 0.15
 LEADER_TOP_N = 2
 
-TREND_SMA_WEEKS = 40  # Retained strictly for 40W warmup alignment & V2 benchmark
+TREND_SMA_WEEKS = 40
 EXECUTION_LAG_DAYS = 2  # Wednesday H.4.1 -> Thursday release -> Friday close trade
-STATIC_REBAL_TOL = 0.10
-DYNAMIC_REBAL_TOL = 0.10  # Tax-agnostic active rebalance drift band
-V2_SMA40_REBAL_TOL = 0.15
+ACTIVE_REBAL_TOL = 0.15
+STATIC_REBAL_TOL = 0.15
+DYNAMIC_REBAL_TOL = ACTIVE_REBAL_TOL
+V2_SMA40_REBAL_TOL = ACTIVE_REBAL_TOL
+V3_LEGACY_REBAL_TOL = 0.10
+# Single-asset limit: above ASSET_LIMIT_MULT x target AND ASSET_LIMIT_ADD over target
+ASSET_LIMIT_MULT = 2.0
+ASSET_LIMIT_ADD = 0.05
+TAX_RATES: Tuple[float, ...] = (0.24, 0.35)
 TRADING_COST_BPS = 10.0  # One-way friction per unit of turnover (round-trip = 2x drift)
+HIGH_FRICTION_BPS = 50.0
 WEEKLY_DCA_AMOUNT = 1000.0
 CAUTION_TRIM_MAX = 0.10
+
+
+def _normalize_as_of_date(as_of_date: Optional[pd.Timestamp]) -> Optional[pd.Timestamp]:
+    if as_of_date is None:
+        return None
+    ts = pd.Timestamp(as_of_date)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return ts.normalize()
 
 
 def _fetch_single_yahoo_ticker(
@@ -226,21 +239,25 @@ def fetch_market_prices(
     start_date: str = MARKET_START_DATE,
     cache_path: Path = MARKET_PRICES_PATH,
     session: Optional[requests.Session] = None,
+    as_of_date: Optional[pd.Timestamp] = None,
+    max_cache_stale_days: int = MAX_MARKET_CACHE_STALE_DAYS,
 ) -> Tuple[pd.DataFrame, str]:
-    """Fetch daily adjusted closes for the allocation universe with CSV cache fallback.
+    """Fetch daily adjusted closes for the allocation universe with bounded CSV cache fallback.
 
-    Returns (prices_df, data_source_note). Raises RuntimeError only if live fetch fails
-    AND no usable cached CSV exists.
+    Returns (prices_df, data_source_note). Raises RuntimeError if live fetch fails AND
+    cached CSV is missing or older than `max_cache_stale_days` relative to `as_of_date`.
     """
     ticker_list = list(tickers) if tickers is not None else list(ASSET_TICKERS)
     start_dt = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
     end_dt = datetime.now(timezone.utc)
     period1 = int(start_dt.timestamp())
     period2 = int(end_dt.timestamp()) + 86400
+    as_of_norm = _normalize_as_of_date(as_of_date)
 
     cached_df = _load_cached_prices(cache_path)
     fetched: Dict[str, pd.Series] = {}
     failed: List[str] = []
+    stale_cache_errors: List[str] = []
 
     own_session = session is None
     sess = session or requests.Session()
@@ -254,15 +271,29 @@ def fetch_market_prices(
                 if cached_df is not None and ticker in cached_df.columns:
                     s = cached_df[ticker].dropna()
                     if not s.empty:
+                        if as_of_norm is not None:
+                            age_days = (as_of_norm - s.index.max()).days
+                            if age_days > max_cache_stale_days:
+                                stale_cache_errors.append(
+                                    f"{ticker}: cached last date {s.index.max().date()} is "
+                                    f"{age_days}d behind {as_of_norm.date()} (limit {max_cache_stale_days}d)"
+                                )
+                                continue
                         fetched[ticker] = s
     finally:
         if own_session:
             sess.close()
 
+    if stale_cache_errors:
+        raise RuntimeError(
+            "Cached market price data is too stale to use as fallback:\n  - "
+            + "\n  - ".join(stale_cache_errors)
+        )
+
     missing_completely = [t for t in ticker_list if t not in fetched or fetched[t].empty]
     if missing_completely:
         raise RuntimeError(
-            f"Market price data unavailable for {missing_completely} and no cached CSV found at '{cache_path}'."
+            f"Market price data unavailable for {missing_completely} and no usable cached CSV found at '{cache_path}'."
         )
 
     prices_df = pd.DataFrame({t: fetched[t] for t in ticker_list}).sort_index()
@@ -283,16 +314,20 @@ def fetch_move_series(
     start_date: str = MARKET_START_DATE,
     cache_path: Path = MOVE_HISTORY_PATH,
     session: Optional[requests.Session] = None,
+    as_of_date: Optional[pd.Timestamp] = None,
+    max_cache_stale_days: int = MAX_MARKET_CACHE_STALE_DAYS,
 ) -> Tuple[pd.Series, str]:
-    """Fetch daily ICE BofA MOVE Index (^MOVE) from Yahoo Finance with CSV cache fallback.
+    """Fetch daily ICE BofA MOVE Index (^MOVE) from Yahoo Finance with bounded CSV cache fallback.
 
     Returns (move_series, note). Never raises on outage; returns an empty Series if
-    both live fetch and cache are unavailable so callers can fall back to DGS10 vol.
+    both live fetch and fresh cache are unavailable so callers switch cleanly to DGS10 vol
+    across the full history (avoiding mixed-scale splicing).
     """
     start_dt = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
     end_dt = datetime.now(timezone.utc)
     period1 = int(start_dt.timestamp())
     period2 = int(end_dt.timestamp()) + 86400
+    as_of_norm = _normalize_as_of_date(as_of_date)
 
     own_session = session is None
     sess = session or requests.Session()
@@ -312,7 +347,14 @@ def fetch_move_series(
             cached_s = cached_df["move"].dropna().astype("float64")
             cached_s.name = "move"
             if not cached_s.empty:
-                last_date = cached_s.index.max().strftime("%Y-%m-%d")
+                last_ts = cached_s.index.max()
+                last_date = last_ts.strftime("%Y-%m-%d")
+                if as_of_norm is not None and (as_of_norm - last_ts).days > max_cache_stale_days:
+                    age_days = (as_of_norm - last_ts).days
+                    return (
+                        pd.Series(dtype="float64", name="move"),
+                        f"Fallback: DGS10 20D realized vol (cached ^MOVE stale by {age_days}d)",
+                    )
                 return cached_s, f"Cached ^MOVE ({last_date})"
         return pd.Series(dtype="float64", name="move"), "Fallback: DGS10 20D realized vol"
     finally:
@@ -320,15 +362,37 @@ def fetch_move_series(
             sess.close()
 
 
+def assets_over_limit(cur_w: np.ndarray, tgt_w: np.ndarray) -> np.ndarray:
+    """True for each asset above twice its target AND 5+ points over it."""
+    cur = np.asarray(cur_w, dtype=float)
+    tgt = np.asarray(tgt_w, dtype=float)
+    return (cur > ASSET_LIMIT_MULT * tgt) & (cur > tgt + ASSET_LIMIT_ADD)
+
+
+def needs_rebalance(cur_w: np.ndarray, tgt_w: np.ndarray, rebal_tol: float, use_asset_limit: bool = True) -> bool:
+    """The one rebalance rule, shared by every backtest and mirrored by the page's calculator."""
+    drift = float(np.abs(np.asarray(cur_w) - np.asarray(tgt_w)).sum() / 2.0)
+    return drift >= rebal_tol or (use_asset_limit and bool(assets_over_limit(cur_w, tgt_w).any()))
+
+
+def _normalize_weights(w: Dict[str, float]) -> Dict[str, float]:
+    total = sum(w.values())
+    if total > 0.0:
+        return {t: v / total for t, v in w.items()}
+    return {t: (1.0 if t == CASH_TICKER else 0.0) for t in ASSET_TICKERS}
+
+
 def compute_caution_weights(
     weights: Dict[str, float],
     credit_alarm: bool,
     regime: str,
+    gld_downtrend: bool = False,
 ) -> Dict[str, float]:
     """Compute extra-caution weights when credit alarm is active.
 
-    Trims up to 10% total proportionally from SPY + BTC-USD (capped at available weight)
-    and splits the trimmed amount +50% SHY / +50% GLD.
+    Trims up to 10% total proportionally from SPY + BTC-USD (capped at available weight).
+    Routes 100% of the trimmed weight to SHY when GLD is in a 2-week downtrend
+    (never adding to a falling gold trend); otherwise splits +50% SHY / +50% GLD.
     """
     out = {t: float(weights.get(t, 0.0)) for t in ASSET_TICKERS}
     if not credit_alarm or regime == "Stress / Risk-Off":
@@ -343,20 +407,31 @@ def compute_caution_weights(
         share = out[t] / available_core
         out[t] = max(0.0, out[t] - trim_total * share)
 
-    out[CASH_TICKER] += trim_total * 0.5
-    out["GLD"] += trim_total * 0.5
+    if gld_downtrend:
+        out[CASH_TICKER] += trim_total
+    else:
+        out[CASH_TICKER] += trim_total * 0.5
+        out["GLD"] += trim_total * 0.5
 
-    total = sum(out.values())
-    if total > 0:
-        out = {t: v / total for t, v in out.items()}
-    return out
+    return _normalize_weights(out)
 
 
-def _normalize_weights(w: Dict[str, float]) -> Dict[str, float]:
-    total = sum(w.values())
-    if total > 0.0:
-        return {t: v / total for t, v in w.items()}
-    return {t: (1.0 if t == CASH_TICKER else 0.0) for t in ASSET_TICKERS}
+def _compute_v2_weights_for_row(
+    regime: str,
+    downtrend_flags: Dict[str, bool],
+    credit_alarm: bool,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Compute V2 target and fixed-caution weights for a single observation."""
+    w = dict(REGIME_BASE_WEIGHTS.get(regime, BASE_STRATEGIC_WEIGHTS))
+    for asset in RISKY_TICKERS:
+        if bool(downtrend_flags.get(asset, False)):
+            cut = w[asset] * 0.5
+            w[asset] -= cut
+            w[CASH_TICKER] += cut
+    w_norm = _normalize_weights(w)
+    gld_down = bool(downtrend_flags.get("GLD", False))
+    w_caut = compute_caution_weights(w_norm, credit_alarm, regime, gld_downtrend=gld_down)
+    return w_norm, w_caut
 
 
 def compute_allocation_data(
@@ -365,7 +440,7 @@ def compute_allocation_data(
     trend_sma_weeks: int = TREND_SMA_WEEKS,
     execution_lag_days: int = EXECUTION_LAG_DAYS,
 ) -> Dict[str, Any]:
-    """Align prices to WALCL Wednesdays and compute V3 GMMA + ROC + Leader Rotation weights."""
+    """Align prices to WALCL Wednesdays and compute V2 (40W SMA) weights + live market snapshot."""
     missing = [t for t in ASSET_TICKERS if t not in prices_df.columns]
     if missing:
         raise ValueError(f"prices_df missing required tickers: {missing}")
@@ -373,7 +448,7 @@ def compute_allocation_data(
     dates = liq_df.index.sort_values()
     px_daily = prices_df[ASSET_TICKERS].sort_index().ffill()
 
-    # Signal prices: Wednesday closes on WALCL dates (zero look-ahead)
+    # Signal prices: Wednesday closes on WALCL dates
     px_sig = px_daily.reindex(dates, method="ffill")
 
     # Execution prices: Friday close (Wednesday + 2 calendar days, ffilled)
@@ -381,21 +456,19 @@ def compute_allocation_data(
     px_exec = px_daily.reindex(exec_dates, method="ffill")
     px_exec.index = dates
 
-    # Retained 40W SMA for identical backtest start warmup & prior V2 benchmark
+    # Primary V2 signal: 40-week SMA with 2-week consecutive downtrend confirmation
     sma40 = px_sig.rolling(window=trend_sma_weeks, min_periods=trend_sma_weeks).mean()
-    pct_vs_sma40 = ((px_sig / sma40) - 1.0) * 100.0
+    pct_vs_sma40 = ((px_sig / sma40.replace(0.0, np.nan)) - 1.0) * 100.0
     below_sma = sma40.notna() & (px_sig <= sma40)
     downtrend_2wk = (below_sma & below_sma.shift(1, fill_value=False)).fillna(False)
 
-    # Weekly Guppy Multiple Moving Average Ribbon (GMMA): 6 short + 6 long EMAs
+    # Legacy V3 helper signals (retained strictly for Strategy Ablation comparison)
     emas = [px_sig.ewm(span=span, adjust=False).mean() for span in GMMA_ALL_SPANS]
     n_short = len(GMMA_SHORT_SPANS)
     gmma_short = sum(emas[:n_short]) / float(n_short)
     gmma_long = sum(emas[n_short:]) / float(len(GMMA_LONG_SPANS))
     gmma_spread_pct = ((gmma_short / gmma_long.replace(0.0, np.nan)) - 1.0) * 100.0
     gmma_order = sum((emas[i] > emas[i + 1]).astype(float) for i in range(len(emas) - 1)) / float(len(emas) - 1)
-
-    # Multi-horizon Rate of Change / Momentum & Volatility-Adjusted Momentum
     roc_13w_pct = px_sig.pct_change(ROC_SHORT_WEEKS) * 100.0
     roc_26w_pct = px_sig.pct_change(ROC_LONG_WEEKS) * 100.0
     vol_26w = px_sig.pct_change().rolling(VOL_LOOKBACK_WEEKS, min_periods=ROC_SHORT_WEEKS).std() * np.sqrt(52.0)
@@ -404,34 +477,23 @@ def compute_allocation_data(
     target_rows: List[Dict[str, float]] = []
     caution_rows: List[Dict[str, float]] = []
     mult_rows: List[Dict[str, float]] = []
-    boost_rows: List[Dict[str, float]] = []
     eff_regimes: List[str] = []
-    rescued_flags: List[bool] = []
 
     has_regime = "regime" in liq_df.columns
-    has_inflection = "inflection_score" in liq_df.columns
     has_alarm = "credit_alarm" in liq_df.columns
 
     for dt in dates:
         regime = str(liq_df.loc[dt, "regime"]) if has_regime and pd.notna(liq_df.loc[dt, "regime"]) else "Neutral / Chop"
-        inf_val = liq_df.loc[dt, "inflection_score"] if has_inflection else np.nan
         credit_alarm = bool(liq_df.loc[dt, "credit_alarm"]) if has_alarm and pd.notna(liq_df.loc[dt, "credit_alarm"]) else False
+        eff_regimes.append(regime)
 
-        # 3M Liquidity Inflection Rescue: upgrade Stress -> Neutral when 3M ROC surges
-        inflection_rescued = (
-            regime == "Stress / Risk-Off"
-            and pd.notna(inf_val)
-            and float(inf_val) >= INFLECTION_RESCUE_THRESHOLD
-        )
-        effective_regime = "Neutral / Chop" if inflection_rescued else regime
-        eff_regimes.append(effective_regime)
-        rescued_flags.append(bool(inflection_rescued))
+        dt_flags = {a: bool(downtrend_2wk.loc[dt, a]) for a in RISKY_TICKERS}
+        w_norm, w_caut = _compute_v2_weights_for_row(regime, dt_flags, credit_alarm)
+        target_rows.append(w_norm)
+        caution_rows.append(w_caut)
 
-        base = dict(REGIME_BASE_WEIGHTS.get(effective_regime, BASE_STRATEGIC_WEIGHTS))
-        w = dict(base)
-        leaders: List[str] = []
+        # Legacy V3 trend multiplier (ablation only)
         row_mult: Dict[str, float] = {}
-
         for asset in RISKY_TICKERS:
             go_raw = gmma_order.loc[dt, asset]
             go = float(go_raw) if pd.notna(go_raw) else 1.0
@@ -441,54 +503,72 @@ def compute_allocation_data(
                 ms = (float(r13 > 0.0) + float(r26 > 0.0)) / 2.0
             else:
                 ms = 1.0
-            mult = 0.5 * go + 0.5 * ms
-            row_mult[asset] = mult
-
-            cut = w[asset] * (1.0 - mult)
-            w[asset] -= cut
-            w[CASH_TICKER] += cut
-
-            if mult >= LEADER_MULT_THRESHOLD:
-                leaders.append(asset)
-
-        # Relative Momentum Leader Rotation: recycle half of freed cash into top-2 leaders
-        # only during Expansion/Neutral when Credit Alarm is inactive.
-        leader_boost: Dict[str, float] = {a: 0.0 for a in RISKY_TICKERS}
-        if leaders and effective_regime != "Stress / Risk-Off" and not credit_alarm:
-            scores: Dict[str, float] = {}
-            for a in leaders:
-                ram = risk_adj_mom.loc[dt, a]
-                if pd.notna(ram) and float(ram) > 0.0:
-                    scores[a] = float(ram)
-            if scores:
-                top = sorted(scores, key=scores.get, reverse=True)[:LEADER_TOP_N]
-                extra_cash = max(0.0, w[CASH_TICKER] - base[CASH_TICKER])
-                redeploy = extra_cash * LEADER_REDEPLOY_FRAC
-                if redeploy > 0.0:
-                    for a in top:
-                        add = min(redeploy / float(len(top)), LEADER_CAP_ADD)
-                        w[a] += add
-                        w[CASH_TICKER] -= add
-                        leader_boost[a] = add
-
-        w_norm = _normalize_weights(w)
+            row_mult[asset] = 0.5 * go + 0.5 * ms
         mult_rows.append(row_mult)
-        boost_rows.append(leader_boost)
-        target_rows.append(w_norm)
-        caution_rows.append(compute_caution_weights(w_norm, credit_alarm, effective_regime))
 
     target_weights = pd.DataFrame(target_rows, index=dates, columns=ASSET_TICKERS, dtype="float64")
     caution_weights = pd.DataFrame(caution_rows, index=dates, columns=ASSET_TICKERS, dtype="float64")
     trend_mult = pd.DataFrame(mult_rows, index=dates, columns=RISKY_TICKERS, dtype="float64")
-    leader_boosts = pd.DataFrame(boost_rows, index=dates, columns=RISKY_TICKERS, dtype="float64")
     effective_regimes_s = pd.Series(eff_regimes, index=dates, name="effective_regime")
-    inflection_rescued_s = pd.Series(rescued_flags, index=dates, dtype=bool, name="inflection_rescued")
+    inflection_rescued_s = pd.Series(False, index=dates, dtype=bool, name="inflection_rescued")
+
+    # Live snapshot. Prices shown are the latest available, but trends are confirmed ONLY on
+    # completed Wednesday closes, exactly as in the backtest. Wednesdays that have passed
+    # since the last H.4.1 date are added so a holiday-delayed release never freezes trends.
+    valid_px_dates = prices_df[ASSET_TICKERS].dropna(how="all").index
+    market_as_of_date = valid_px_dates.max() if len(valid_px_dates) > 0 else dates[-1]
+    px_latest_row = px_daily.loc[market_as_of_date]
+    price_dates = {t: prices_df[t].last_valid_index() for t in ASSET_TICKERS}
+
+    last_walcl_date = dates[-1]
+    gap_days = (market_as_of_date - last_walcl_date).days
+    extra_weds = pd.date_range(
+        last_walcl_date + pd.Timedelta(days=7), market_as_of_date - pd.Timedelta(days=1), freq="7D"
+    )
+    px_live_weekly = px_sig
+    if len(extra_weds) > 0:
+        px_live_weekly = pd.concat([px_sig, px_daily.reindex(extra_weds, method="ffill")])
+    trend_as_of_date = px_live_weekly.index[-1]
+
+    live_sma40_df = px_live_weekly.rolling(window=trend_sma_weeks, min_periods=trend_sma_weeks).mean()
+    live_below_df = (live_sma40_df.notna() & (px_live_weekly <= live_sma40_df)).fillna(False)
+    live_down2_df = (live_below_df & live_below_df.shift(1, fill_value=False)).fillna(False)
+
+    live_prices = px_latest_row
+    live_sma40 = live_sma40_df.iloc[-1]
+    live_pct_vs_sma40 = ((live_prices / live_sma40.replace(0.0, np.nan)) - 1.0) * 100.0
+    live_below_1wk = live_below_df.iloc[-1]
+    live_downtrend_2wk = live_down2_df.iloc[-1]
+    live_roc_13w = px_live_weekly.pct_change(ROC_SHORT_WEEKS).iloc[-1] * 100.0
+
+    latest_regime = str(liq_df.iloc[-1]["regime"]) if has_regime and pd.notna(liq_df.iloc[-1]["regime"]) else "Neutral / Chop"
+    latest_alarm = bool(liq_df.iloc[-1]["credit_alarm"]) if has_alarm and pd.notna(liq_df.iloc[-1]["credit_alarm"]) else False
+    live_dt_flags = {a: bool(live_downtrend_2wk[a]) for a in RISKY_TICKERS}
+    live_target_w, live_caution_w = _compute_v2_weights_for_row(latest_regime, live_dt_flags, latest_alarm)
+
+    live_snapshot: Dict[str, Any] = {
+        "market_as_of_date": market_as_of_date,
+        "macro_as_of_date": last_walcl_date,
+        "trend_as_of_date": trend_as_of_date,
+        "price_dates": price_dates,
+        "macro_lag_days": max(0, int(gap_days)),
+        "prices": live_prices,
+        "sma40": live_sma40,
+        "pct_vs_sma40": live_pct_vs_sma40,
+        "below_sma_1wk": live_below_1wk,
+        "downtrend_2wk": live_downtrend_2wk,
+        "roc_13w_pct": live_roc_13w,
+        "target_weights": live_target_w,
+        "caution_weights": live_caution_w,
+        "gld_downtrend": bool(live_downtrend_2wk["GLD"]),
+    }
 
     return {
         "px_sig": px_sig,
         "px_exec": px_exec,
         "sma40": sma40,
         "pct_vs_sma40": pct_vs_sma40,
+        "below_sma": below_sma,
         "downtrend_2wk": downtrend_2wk,
         "gmma_short": gmma_short,
         "gmma_long": gmma_long,
@@ -499,11 +579,11 @@ def compute_allocation_data(
         "ret_13w_pct": roc_13w_pct,
         "risk_adj_mom": risk_adj_mom,
         "trend_mult": trend_mult,
-        "leader_boosts": leader_boosts,
         "effective_regimes": effective_regimes_s,
         "inflection_rescued": inflection_rescued_s,
         "target_weights": target_weights,
         "caution_weights": caution_weights,
+        "live_snapshot": live_snapshot,
     }
 
 
@@ -512,8 +592,18 @@ def _simulate_lump_sum_portfolio(
     target_weights_df: pd.DataFrame,
     rebal_tol: float,
     cost_bps: float = TRADING_COST_BPS,
+    rf_returns: Optional[pd.Series] = None,
+    use_asset_limit: bool = True,
+    tax_rate: float = 0.0,
 ) -> Dict[str, Any]:
-    """Simulate a drift-band rebalanced portfolio indexed to 100, net of trading costs."""
+    """Simulate a drift-band rebalanced portfolio indexed to 100, net of trading costs.
+
+    With `tax_rate` > 0, realized gains (average cost, losses carried forward) are taxed at
+    that one flat rate at each year end and at the final date. Gains still unsold are not taxed.
+
+    Sharpe uses excess returns over SHY (risk-free proxy).
+    Sortino uses downside semi-deviation over ALL observations (sqrt(mean(min(ex, 0)^2))).
+    """
     idx = returns_df.index
     cols = ASSET_TICKERS
     val = 100.0
@@ -521,6 +611,8 @@ def _simulate_lump_sum_portfolio(
     equity = [val]
     turnover = 0.0
     rebal_events = 0
+    basis = cur_w * val
+    realized = 0.0
 
     ret_arr = returns_df[cols].fillna(0.0).values
     tgt_arr = target_weights_df[cols].values
@@ -533,11 +625,22 @@ def _simulate_lump_sum_portfolio(
             cur_w = cur_w / step_sum
         tgt = tgt_arr[i]
         drift = float(np.abs(cur_w - tgt).sum() / 2.0)
-        if drift >= rebal_tol:
+        if needs_rebalance(cur_w, tgt, rebal_tol, use_asset_limit):
+            pre = cur_w * val
             val *= 1.0 - drift * (cost_bps / 10000.0) * 2.0
+            post = tgt * val
+            sold = np.maximum(pre - post, 0.0)
+            frac = np.divide(sold, pre, out=np.zeros_like(pre), where=pre > 0.0)
+            realized += float((frac * (pre - basis)).sum())
+            basis = basis * (1.0 - frac) + np.maximum(post - pre, 0.0)
             turnover += drift
             rebal_events += 1
             cur_w = tgt.copy()
+        if tax_rate > 0.0 and realized > 0.0 and (i == len(idx) - 1 or idx[i + 1].year != idx[i].year):
+            keep = 1.0 - realized * tax_rate / val
+            val *= keep
+            basis = basis * keep
+            realized = 0.0
         equity.append(val)
 
     eq_s = pd.Series(equity, index=idx, dtype="float64")
@@ -547,11 +650,21 @@ def _simulate_lump_sum_portfolio(
     max_dd_pct = float(dd_s.min())
 
     weekly_rets = eq_s.pct_change().dropna()
-    ret_std = float(weekly_rets.std())
-    sharpe = float((weekly_rets.mean() / ret_std) * np.sqrt(52.0)) if ret_std > 0.0 else 0.0
-    downside = weekly_rets[weekly_rets < 0.0]
-    down_std = float(downside.std()) if len(downside) >= 2 else 0.0
-    sortino = float((weekly_rets.mean() / down_std) * np.sqrt(52.0)) if down_std > 0.0 and np.isfinite(down_std) else 0.0
+    if rf_returns is not None:
+        rf = rf_returns.reindex(weekly_rets.index).fillna(0.0).astype(float)
+    elif CASH_TICKER in returns_df.columns:
+        rf = returns_df[CASH_TICKER].reindex(weekly_rets.index).fillna(0.0).astype(float)
+    else:
+        rf = pd.Series(0.0, index=weekly_rets.index, dtype="float64")
+
+    excess = weekly_rets - rf
+    ex_std = float(excess.std())
+    sharpe = float((excess.mean() / ex_std) * np.sqrt(52.0)) if ex_std > 0.0 and np.isfinite(ex_std) else 0.0
+
+    down_sq = np.minimum(excess.values, 0.0) ** 2
+    down_dev = float(np.sqrt(np.mean(down_sq))) if len(down_sq) > 0 else 0.0
+    sortino = float((excess.mean() / down_dev) * np.sqrt(52.0)) if down_dev > 0.0 and np.isfinite(down_dev) else 0.0
+
     calmar = float(cagr_pct / abs(max_dd_pct)) if max_dd_pct < 0.0 else 0.0
     ulcer_index = float(np.sqrt(np.mean(dd_s.values ** 2)))
     annual_turnover_pct = (turnover / years) * 100.0
@@ -575,7 +688,7 @@ def _simulate_dca_static(
     weights: Dict[str, float],
     weekly_amount: float = WEEKLY_DCA_AMOUNT,
 ) -> Dict[str, Any]:
-    """Buy fixed strategic weights every week; never sell."""
+    """Unrebalanced buy-and-hold DCA: buy fixed strategic weights every week; never sell."""
     idx = px_exec.index
     cols = ASSET_TICKERS
     px_arr = px_exec[cols].values.astype(float)
@@ -606,10 +719,10 @@ def _simulate_dca_active_rebal(
     px_exec: pd.DataFrame,
     target_weights_df: pd.DataFrame,
     weekly_amount: float = WEEKLY_DCA_AMOUNT,
-    rebal_tol: float = DYNAMIC_REBAL_TOL,
+    rebal_tol: float = ACTIVE_REBAL_TOL,
     cost_bps: float = TRADING_COST_BPS,
 ) -> Dict[str, Any]:
-    """Weekly new-cash routing with tax-agnostic full rebalance when drift >= rebal_tol."""
+    """Weekly deficit-first new-cash routing with a full rebalance when `needs_rebalance` fires."""
     idx = px_exec.index
     cols = ASSET_TICKERS
     px_arr = px_exec[cols].values.astype(float)
@@ -636,7 +749,7 @@ def _simulate_dca_active_rebal(
         cur_w = val_after / total_after if total_after > 0.0 else w_arr[i]
         drift = float(np.abs(cur_w - w_arr[i]).sum() / 2.0)
 
-        if drift >= rebal_tol:
+        if needs_rebalance(cur_w, w_arr[i], rebal_tol):
             total_net = total_after * (1.0 - drift * (cost_bps / 10000.0) * 2.0)
             shares = (total_net * w_arr[i]) / px_arr[i]
             rebal_events += 1
@@ -663,41 +776,63 @@ def _build_ablation_weights(
     alloc_data: Dict[str, Any],
     valid_idx: pd.Index,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Build benchmark weight series for Prior V2 (40W SMA) and Pure Price (GMMA+ROC)."""
+    """Build fair benchmark weight series for Pure Price (40W SMA) and Legacy V3 (GMMA+ROC)."""
     downtrend_2wk: pd.DataFrame = alloc_data["downtrend_2wk"]
     trend_mult: pd.DataFrame = alloc_data["trend_mult"]
+    risk_adj_mom: pd.DataFrame = alloc_data["risk_adj_mom"]
+    has_alarm = "credit_alarm" in liq_df.columns
 
-    v2_rows: List[Dict[str, float]] = []
-    pure_rows: List[Dict[str, float]] = []
+    pure_sma40_rows: List[Dict[str, float]] = []
+    legacy_v3_rows: List[Dict[str, float]] = []
 
     for dt in valid_idx:
         regime = str(liq_df.loc[dt, "regime"]) if "regime" in liq_df.columns else "Neutral / Chop"
+        credit_alarm = bool(liq_df.loc[dt, "credit_alarm"]) if has_alarm and pd.notna(liq_df.loc[dt, "credit_alarm"]) else False
 
-        # Prior V2: Liquidity base + 40W SMA 2W downtrend halving into SHY
-        w_v2 = dict(REGIME_BASE_WEIGHTS.get(regime, BASE_STRATEGIC_WEIGHTS))
-        for a in RISKY_TICKERS:
-            if bool(downtrend_2wk.loc[dt, a]):
-                cut = w_v2[a] * 0.5
-                w_v2[a] -= cut
-                w_v2[CASH_TICKER] += cut
-        v2_rows.append(_normalize_weights(w_v2))
-
-        # Pure Price: Strategic weights scaled by GMMA + ROC multiplier (NO liquidity)
+        # Pure Price (40W SMA only, NO liquidity — identical trend rule & 15% drift band)
         w_pure = dict(BASE_STRATEGIC_WEIGHTS)
         for a in RISKY_TICKERS:
+            if bool(downtrend_2wk.loc[dt, a]):
+                cut = w_pure[a] * 0.5
+                w_pure[a] -= cut
+                w_pure[CASH_TICKER] += cut
+        pure_sma40_rows.append(_normalize_weights(w_pure))
+
+        # Legacy V3: Liquidity base + GMMA/ROC multiplier + Top-2 Leader Rotation (10% drift)
+        base_v3 = dict(REGIME_BASE_WEIGHTS.get(regime, BASE_STRATEGIC_WEIGHTS))
+        w_v3 = dict(base_v3)
+        leaders: List[str] = []
+        for a in RISKY_TICKERS:
             mult = float(trend_mult.loc[dt, a])
-            cut = w_pure[a] * (1.0 - mult)
-            w_pure[a] -= cut
-            w_pure[CASH_TICKER] += cut
-        pure_rows.append(_normalize_weights(w_pure))
+            cut = w_v3[a] * (1.0 - mult)
+            w_v3[a] -= cut
+            w_v3[CASH_TICKER] += cut
+            if mult >= LEADER_MULT_THRESHOLD:
+                leaders.append(a)
+        if leaders and regime != "Stress / Risk-Off" and not credit_alarm:
+            scores: Dict[str, float] = {}
+            for a in leaders:
+                ram = risk_adj_mom.loc[dt, a]
+                if pd.notna(ram) and float(ram) > 0.0:
+                    scores[a] = float(ram)
+            if scores:
+                top = sorted(scores, key=scores.get, reverse=True)[:LEADER_TOP_N]
+                extra_cash = max(0.0, w_v3[CASH_TICKER] - base_v3[CASH_TICKER])
+                redeploy = extra_cash * LEADER_REDEPLOY_FRAC
+                if redeploy > 0.0:
+                    for a in top:
+                        add = min(redeploy / float(len(top)), LEADER_CAP_ADD)
+                        w_v3[a] += add
+                        w_v3[CASH_TICKER] -= add
+        legacy_v3_rows.append(_normalize_weights(w_v3))
 
     return (
-        pd.DataFrame(v2_rows, index=valid_idx, columns=ASSET_TICKERS, dtype="float64"),
-        pd.DataFrame(pure_rows, index=valid_idx, columns=ASSET_TICKERS, dtype="float64"),
+        pd.DataFrame(pure_sma40_rows, index=valid_idx, columns=ASSET_TICKERS, dtype="float64"),
+        pd.DataFrame(legacy_v3_rows, index=valid_idx, columns=ASSET_TICKERS, dtype="float64"),
     )
 
 
-def _comparison_row(name: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
+def _comparison_row(name: str, metrics: Dict[str, Any], is_winner: bool = False) -> Dict[str, Any]:
     return {
         "name": name,
         "cagr_pct": metrics["cagr_pct"],
@@ -708,16 +843,38 @@ def _comparison_row(name: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
         "ulcer_index": metrics["ulcer_index"],
         "rebal_events": metrics["rebal_events"],
         "annual_turnover_pct": metrics["annual_turnover_pct"],
+        "is_winner": is_winner,
     }
+
+
+def _mark_dynamic_winner(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Mark the winner dynamically by highest Sharpe, tie-break lowest |Max DD|."""
+    if not rows:
+        return rows
+    best_idx = max(
+        range(len(rows)),
+        key=lambda i: (float(rows[i]["sharpe"]), -abs(float(rows[i]["max_dd_pct"]))),
+    )
+    out: List[Dict[str, Any]] = []
+    for i, row in enumerate(rows):
+        copy = dict(row)
+        copy["is_winner"] = (i == best_idx)
+        out.append(copy)
+    return out
 
 
 def run_point_in_time_backtest(
     liq_df: pd.DataFrame,
     alloc_data: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Run strict point-in-time backtest (Wednesday signal -> Friday close, net 10 bps)."""
+    """Run approximate point-in-time backtest (Wed signal -> Fri close, net 10 bps).
+
+    Primary `dynamic` strategy is V2 with default-on fixed Credit Alarm caution weights
+    (15% drift band). Comparisons are scored dynamically by Sharpe (tie-break: Max DD).
+    """
     px_exec: pd.DataFrame = alloc_data["px_exec"]
     sma40: pd.DataFrame = alloc_data["sma40"]
+    caution_weights: pd.DataFrame = alloc_data["caution_weights"]
     target_weights: pd.DataFrame = alloc_data["target_weights"]
 
     valid_mask = (
@@ -731,36 +888,131 @@ def run_point_in_time_backtest(
 
     px_sub = px_exec.loc[valid_idx, ASSET_TICKERS]
     rets_sub = px_sub.pct_change().fillna(0.0)
-    w_dyn_sub = target_weights.loc[valid_idx, ASSET_TICKERS]
+    rf_sub = rets_sub[CASH_TICKER]
+
+    w_dyn_sub = caution_weights.loc[valid_idx, ASSET_TICKERS]
+    w_dyn_nocaut_sub = target_weights.loc[valid_idx, ASSET_TICKERS]
     w_static_sub = pd.DataFrame(
         [BASE_STRATEGIC_WEIGHTS] * len(valid_idx),
         index=valid_idx,
         columns=ASSET_TICKERS,
         dtype="float64",
     )
-    w_v2_sub, w_pure_sub = _build_ablation_weights(liq_df, alloc_data, valid_idx)
+    w_pure_sma40_sub, w_legacy_v3_sub = _build_ablation_weights(liq_df, alloc_data, valid_idx)
     reg_sub = liq_df.loc[valid_idx, "regime"].astype(str)
 
-    dynamic_bt = _simulate_lump_sum_portfolio(rets_sub, w_dyn_sub, rebal_tol=DYNAMIC_REBAL_TOL, cost_bps=TRADING_COST_BPS)
-    static_bt = _simulate_lump_sum_portfolio(rets_sub, w_static_sub, rebal_tol=STATIC_REBAL_TOL, cost_bps=TRADING_COST_BPS)
-    v2_bt = _simulate_lump_sum_portfolio(rets_sub, w_v2_sub, rebal_tol=V2_SMA40_REBAL_TOL, cost_bps=TRADING_COST_BPS)
-    pure_bt = _simulate_lump_sum_portfolio(rets_sub, w_pure_sub, rebal_tol=DYNAMIC_REBAL_TOL, cost_bps=TRADING_COST_BPS)
-
-    dca_static = _simulate_dca_static(px_sub, BASE_STRATEGIC_WEIGHTS, weekly_amount=WEEKLY_DCA_AMOUNT)
-    dca_active = _simulate_dca_active_rebal(
-        px_sub,
-        w_dyn_sub,
-        weekly_amount=WEEKLY_DCA_AMOUNT,
-        rebal_tol=DYNAMIC_REBAL_TOL,
-        cost_bps=TRADING_COST_BPS,
+    dynamic_bt = _simulate_lump_sum_portfolio(
+        rets_sub, w_dyn_sub, rebal_tol=DYNAMIC_REBAL_TOL, cost_bps=TRADING_COST_BPS, rf_returns=rf_sub
+    )
+    dynamic_no_caution_bt = _simulate_lump_sum_portfolio(
+        rets_sub, w_dyn_nocaut_sub, rebal_tol=DYNAMIC_REBAL_TOL, cost_bps=TRADING_COST_BPS, rf_returns=rf_sub
+    )
+    static_bt = _simulate_lump_sum_portfolio(
+        rets_sub, w_static_sub, rebal_tol=STATIC_REBAL_TOL, cost_bps=TRADING_COST_BPS, rf_returns=rf_sub
+    )
+    pure_sma40_bt = _simulate_lump_sum_portfolio(
+        rets_sub, w_pure_sma40_sub, rebal_tol=V2_SMA40_REBAL_TOL, cost_bps=TRADING_COST_BPS, rf_returns=rf_sub
+    )
+    legacy_v3_bt = _simulate_lump_sum_portfolio(
+        rets_sub, w_legacy_v3_sub, rebal_tol=V3_LEGACY_REBAL_TOL, cost_bps=TRADING_COST_BPS, rf_returns=rf_sub, use_asset_limit=False
     )
 
-    model_comparison: List[Dict[str, Any]] = [
-        _comparison_row("V3: Liquidity + Guppy + ROC (Active)", dynamic_bt),
-        _comparison_row("Prior V2: Liquidity + 40W SMA", v2_bt),
-        _comparison_row("Pure Price: Guppy + ROC (No Liquidity)", pure_bt),
-        _comparison_row("Static Strategic (45/15/15/10/15)", static_bt),
+    dca_active = _simulate_dca_active_rebal(
+        px_sub, w_dyn_sub, weekly_amount=WEEKLY_DCA_AMOUNT, rebal_tol=DYNAMIC_REBAL_TOL, cost_bps=TRADING_COST_BPS
+    )
+    dca_static_rebal = _simulate_dca_active_rebal(
+        px_sub, w_static_sub, weekly_amount=WEEKLY_DCA_AMOUNT, rebal_tol=STATIC_REBAL_TOL, cost_bps=TRADING_COST_BPS
+    )
+    dca_static_bh = _simulate_dca_static(px_sub, BASE_STRATEGIC_WEIGHTS, weekly_amount=WEEKLY_DCA_AMOUNT)
+
+    raw_comparison: List[Dict[str, Any]] = [
+        _comparison_row("This system (liquidity + trend)", dynamic_bt),
+        _comparison_row("Earlier version (retired)", legacy_v3_bt),
+        _comparison_row("Trend only (no liquidity)", pure_sma40_bt),
+        _comparison_row("Fixed mix (45/15/15/10/15)", static_bt),
     ]
+    model_comparison = _mark_dynamic_winner(raw_comparison)
+
+    # Stress & Reality Checks: Recent 5Y, 50 bps High Friction, Ex-BTC
+    recent_5y: Optional[Dict[str, Any]] = None
+    mask_2022 = valid_idx >= "2022-01-01"
+    if int(mask_2022.sum()) >= 52:
+        r_idx = valid_idx[mask_2022]
+        r_label = f"{r_idx[0].strftime('%Y-%m-%d')} to {r_idx[-1].strftime('%Y-%m-%d')} ({len(r_idx)} wks)"
+    elif len(valid_idx) >= 52:
+        r_idx = valid_idx[len(valid_idx) // 2 :]
+        r_label = f"2nd Half: {r_idx[0].strftime('%Y-%m-%d')} to {r_idx[-1].strftime('%Y-%m-%d')} ({len(r_idx)} wks)"
+    else:
+        r_idx = pd.DatetimeIndex([])
+        r_label = ""
+
+    if len(r_idx) >= 52:
+        r_sub = rets_sub.loc[r_idx]
+        rf_r = rf_sub.loc[r_idx]
+        recent_5y = {
+            "label": r_label,
+            "v2": _comparison_row(
+                "This system",
+                _simulate_lump_sum_portfolio(r_sub, w_dyn_sub.loc[r_idx], DYNAMIC_REBAL_TOL, TRADING_COST_BPS, rf_r),
+            ),
+            "legacy_v3": _comparison_row(
+                "Earlier version (retired)",
+                _simulate_lump_sum_portfolio(r_sub, w_legacy_v3_sub.loc[r_idx], V3_LEGACY_REBAL_TOL, TRADING_COST_BPS, rf_r, False),
+            ),
+            "pure_sma40": _comparison_row(
+                "Trend only",
+                _simulate_lump_sum_portfolio(r_sub, w_pure_sma40_sub.loc[r_idx], V2_SMA40_REBAL_TOL, TRADING_COST_BPS, rf_r),
+            ),
+            "static": _comparison_row(
+                "Fixed mix",
+                _simulate_lump_sum_portfolio(r_sub, w_static_sub.loc[r_idx], STATIC_REBAL_TOL, TRADING_COST_BPS, rf_r),
+            ),
+        }
+
+    high_friction_50bps = {
+        "cost_bps": HIGH_FRICTION_BPS,
+        "v2": _comparison_row(
+            "This system",
+            _simulate_lump_sum_portfolio(rets_sub, w_dyn_sub, DYNAMIC_REBAL_TOL, HIGH_FRICTION_BPS, rf_sub),
+        ),
+        "legacy_v3": _comparison_row(
+            "Earlier version (retired)",
+            _simulate_lump_sum_portfolio(rets_sub, w_legacy_v3_sub, V3_LEGACY_REBAL_TOL, HIGH_FRICTION_BPS, rf_sub, False),
+        ),
+        "static": _comparison_row(
+            "Fixed mix",
+            _simulate_lump_sum_portfolio(rets_sub, w_static_sub, STATIC_REBAL_TOL, HIGH_FRICTION_BPS, rf_sub),
+        ),
+    }
+
+    w_dyn_nobtc = w_dyn_sub.copy()
+    w_dyn_nobtc[CASH_TICKER] += w_dyn_nobtc["BTC-USD"]
+    w_dyn_nobtc["BTC-USD"] = 0.0
+    w_sta_nobtc = w_static_sub.copy()
+    w_sta_nobtc[CASH_TICKER] += w_sta_nobtc["BTC-USD"]
+    w_sta_nobtc["BTC-USD"] = 0.0
+    ex_btc = {
+        "v2": _comparison_row(
+            "This system",
+            _simulate_lump_sum_portfolio(rets_sub, w_dyn_nobtc, DYNAMIC_REBAL_TOL, TRADING_COST_BPS, rf_sub),
+        ),
+        "static": _comparison_row(
+            "Fixed mix",
+            _simulate_lump_sum_portfolio(rets_sub, w_sta_nobtc, STATIC_REBAL_TOL, TRADING_COST_BPS, rf_sub),
+        ),
+    }
+
+    after_tax = {
+        rate: {
+            "v2": _simulate_lump_sum_portfolio(
+                rets_sub, w_dyn_sub, DYNAMIC_REBAL_TOL, TRADING_COST_BPS, rf_sub, tax_rate=rate
+            ),
+            "static": _simulate_lump_sum_portfolio(
+                rets_sub, w_static_sub, STATIC_REBAL_TOL, TRADING_COST_BPS, rf_sub, tax_rate=rate
+            ),
+        }
+        for rate in TAX_RATES
+    }
 
     # 13-week forward return matrix by confirmed regime
     fwd_13w = px_sub.pct_change(13).shift(-13) * 100.0
@@ -792,45 +1044,66 @@ def run_point_in_time_backtest(
         "end_date": valid_idx[-1].strftime("%Y-%m-%d"),
         "weeks": int(len(valid_idx)),
         "cost_bps": TRADING_COST_BPS,
+        "rebal_tol_pct": int(round(ACTIVE_REBAL_TOL * 100)),
         "static": static_bt,
         "dynamic": dynamic_bt,
-        "v2_sma40": v2_bt,
-        "pure_gmma_roc": pure_bt,
-        "dca_static": dca_static,
+        "dynamic_no_caution": dynamic_no_caution_bt,
+        "v2_sma40": dynamic_bt,
+        "pure_sma40": pure_sma40_bt,
+        "legacy_v3": legacy_v3_bt,
+        "dca_static": dca_static_bh,
+        "dca_static_bh": dca_static_bh,
+        "dca_static_rebal": dca_static_rebal,
         "dca_active": dca_active,
         "model_comparison": model_comparison,
+        "stress_checks": {
+            "recent_5y": recent_5y,
+            "high_friction_50bps": high_friction_50bps,
+            "ex_btc": ex_btc,
+        },
+        "after_tax": after_tax,
         "regime_matrix": regime_matrix,
         "regimes": reg_sub,
     }
-
-
-def _classify_trend_label(mult: float) -> str:
-    if mult >= 0.85:
-        return "Full Bull"
-    if mult >= 0.65:
-        return "Bullish"
-    if mult >= 0.40:
-        return "Mixed / Turning"
-    if mult >= 0.20:
-        return "Weakening"
-    return "Bearish"
 
 
 def build_weekly_action_ticket(
     liq_df: pd.DataFrame,
     alloc_data: Dict[str, Any],
     data_source_note: str = "",
+    as_of_date: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
-    """Build the plain-English weekly capital allocation ticket for the latest observation."""
+    """Build the weekly ticket: targets, plain-English reasons, and any reason to block orders."""
     latest_dt = liq_df.index[-1]
     latest_liq = liq_df.iloc[-1]
+    live = alloc_data["live_snapshot"]
 
     regime = str(latest_liq["regime"])
-    effective_regime = str(alloc_data["effective_regimes"].loc[latest_dt])
-    inflection_rescued = bool(alloc_data["inflection_rescued"].loc[latest_dt])
     regime_weeks = int(latest_liq["regime_weeks"]) if "regime_weeks" in liq_df.columns and pd.notna(latest_liq["regime_weeks"]) else 1
     regime_changed = bool(latest_liq["regime_changed"]) if "regime_changed" in liq_df.columns and pd.notna(latest_liq["regime_changed"]) else False
     credit_alarm = bool(latest_liq["credit_alarm"]) if "credit_alarm" in liq_df.columns and pd.notna(latest_liq["credit_alarm"]) else False
+    is_provisional = bool(latest_liq["is_provisional"]) if "is_provisional" in liq_df.columns and pd.notna(latest_liq["is_provisional"]) else False
+    provisional_weeks = int(liq_df["is_provisional"].sum()) if "is_provisional" in liq_df.columns else 0
+
+    macro_as_of_date = live["macro_as_of_date"].strftime("%Y-%m-%d")
+    market_as_of_date = live["market_as_of_date"].strftime("%Y-%m-%d")
+    trend_as_of_date = live["trend_as_of_date"].strftime("%Y-%m-%d")
+    macro_lag_days = int(live["macro_lag_days"])
+
+    # Freshness is judged on the OLDEST price: Bitcoin trades at weekends and must never
+    # make old stock, gold or bond prices look current.
+    as_of = _normalize_as_of_date(as_of_date)
+    if as_of is None:
+        as_of = live["market_as_of_date"]
+    price_dates = live["price_dates"]
+    oldest_price_date = min(price_dates.values())
+    block_reasons = [
+        f"{t} price is {(as_of - d).days} days old (last {d.strftime('%Y-%m-%d')})"
+        for t, d in price_dates.items()
+        if (as_of - d).days > MAX_PRICE_AGE_DAYS
+    ]
+    macro_is_stale = macro_lag_days > WALCL_WARN_STALE_DAYS
+    gld_downtrend = bool(live["gld_downtrend"])
 
     alarm_reasons: List[str] = []
     ccc_val = latest_liq.get("ccc_oas_pct")
@@ -840,117 +1113,73 @@ def build_weekly_action_ticket(
     if pd.notna(sofr_diff) and float(sofr_diff) >= 15.0:
         alarm_reasons.append(f"SOFR−EFFR at {float(sofr_diff):+.1f} bps (≥+15 bps stress)")
 
-    px_sig: pd.DataFrame = alloc_data["px_sig"]
-    gmma_order: pd.DataFrame = alloc_data["gmma_order"]
-    gmma_spread_pct: pd.DataFrame = alloc_data["gmma_spread_pct"]
-    roc_13w_pct: pd.DataFrame = alloc_data["roc_13w_pct"]
-    roc_26w_pct: pd.DataFrame = alloc_data["roc_26w_pct"]
-    trend_mult: pd.DataFrame = alloc_data["trend_mult"]
-    leader_boosts: pd.DataFrame = alloc_data["leader_boosts"]
-    target_weights: pd.DataFrame = alloc_data["target_weights"]
-    caution_weights: pd.DataFrame = alloc_data["caution_weights"]
+    live_prices = live["prices"]
+    live_sma40 = live["sma40"]
+    live_pct_vs = live["pct_vs_sma40"]
+    live_below_1wk = live["below_sma_1wk"]
+    live_down_2wk = live["downtrend_2wk"]
+    live_roc_13w = live["roc_13w_pct"]
+    target_w_map = live["target_weights"]
+    caution_w_map = live["caution_weights"]
 
-    cash_target = float(target_weights.loc[latest_dt, CASH_TICKER])
-    weak_risk_assets = [
-        t for t in CORE_RISK_TICKERS if float(trend_mult.loc[latest_dt, t]) < 0.50
-    ]
+    active_cash_target = float(caution_w_map[CASH_TICKER] if credit_alarm else target_w_map[CASH_TICKER])
+    rebal_tol_pct = int(round(ACTIVE_REBAL_TOL * 100))
 
+    plain_regime = {
+        "Expansion (Risk-On)": "Liquidity is growing",
+        "Neutral / Chop": "Liquidity is mixed",
+        "Contraction (Headwind)": "Liquidity is shrinking",
+        "Stress / Risk-Off": "Markets are under stress",
+    }.get(regime, regime)
     if (
-        effective_regime == "Stress / Risk-Off"
-        or (effective_regime == "Contraction (Headwind)" and credit_alarm)
-        or cash_target >= 0.50
+        regime == "Stress / Risk-Off"
+        or (regime == "Contraction (Headwind)" and credit_alarm)
+        or active_cash_target >= 0.50
     ):
-        action_status = "DEFENSIVE — REBALANCE TO TARGETS"
-        action_level = "alert"
-        action_headline = "DEFENSIVE — Rebalance to Target Weights & Protect Capital"
-        why_bits = [f"{effective_regime} (Wk {regime_weeks})"]
-        if credit_alarm:
-            why_bits.append("active Credit Alarm")
-        if weak_risk_assets:
-            why_bits.append(f"weak Guppy/ROC in {', '.join(weak_risk_assets)}")
-        else:
-            why_bits.append(f"target Cash / T-Bills at {cash_target * 100.0:.1f}%")
-        action_summary = (
-            f"Macro and momentum signals favor defense ({'; '.join(why_bits)}). "
-            f"Park new weekly cash in SHY / target weights and rebalance the portfolio directly to targets "
-            f"if total portfolio drift is ≥ {int(DYNAMIC_REBAL_TOL * 100)}%."
-        )
-    elif inflection_rescued or (effective_regime == "Expansion (Risk-On)" and (regime_changed or regime_weeks <= 2)):
-        action_status = "DEPLOY / RE-ENTER RISK"
-        action_level = "deploy"
-        if inflection_rescued:
-            action_headline = "DEPLOY / RE-ENTER RISK — 3M Liquidity Inflection Rescue Active"
-            action_summary = (
-                f"3-month G3 liquidity surged (≥{int(INFLECTION_RESCUE_THRESHOLD)}th percentile), upgrading "
-                "Stress / Risk-Off to Neutral / Chop early. Deploy SHY dry powder and new cash into bullish "
-                "Guppy + ROC buckets as trends turn upward."
-            )
-        else:
-            action_headline = "DEPLOY / RE-ENTER RISK — Expansion Confirmed"
-            action_summary = (
-                f"Liquidity confirmed Expansion / Risk-On (Week {regime_weeks}). "
-                "Deploy excess Cash / T-Bills (SHY) alongside this week's new cash into bullish "
-                "Guppy + ROC buckets."
-            )
+        action_status, action_level = "DEFENSIVE TARGETS", "alert"
+    elif regime == "Expansion (Risk-On)":
+        action_status, action_level = "GROWTH TARGETS", "deploy"
     else:
-        action_status = "ROUTE NEW CASH / CHECK 10% DRIFT"
-        action_level = "hold"
-        action_headline = "ROUTE NEW CASH — Check 10% Portfolio Drift Band"
-        if credit_alarm:
-            action_summary = (
-                f"Active regime: {effective_regime} (Week {regime_weeks}). Allocate this week's new cash "
-                "using the split below and rebalance existing holdings only when drift ≥ 10%. "
-                "The Credit Alarm extra-caution toggle is on by default to shift up to 10% from Equities/Crypto into Gold & T-Bills."
-            )
-        else:
-            action_summary = (
-                f"Active regime: {effective_regime} (Week {regime_weeks}). Allocate this week's new cash "
-                "using the calculator below and rebalance existing holdings when total portfolio drift reaches 10%."
-            )
+        action_status, action_level = "BALANCED TARGETS", "hold"
+    if block_reasons:
+        action_status = "BLOCKED: DO NOT TRADE"
+    action_headline = f"{plain_regime} (week {regime_weeks}): {action_status.split(':')[0].lower()}"
+    down_all = [t for t in RISKY_TICKERS if bool(live_down_2wk[t])]
+    action_summary = f"Short Treasuries (SHY) target: {active_cash_target * 100.0:.1f}%. "
+    if down_all:
+        action_summary += f"Falling, so their targets are halved: {', '.join(down_all)}. "
+    action_summary += (
+        f"You only sell when your whole portfolio is {rebal_tol_pct}% or more off target, or when one "
+        f"asset is above twice its target and at least {ASSET_LIMIT_ADD * 100:.0f} points over it."
+    )
 
     assets: List[Dict[str, Any]] = []
     for ticker in ASSET_TICKERS:
         cfg = ASSET_CONFIG[ticker]
-        price = px_sig.loc[latest_dt, ticker]
-        r13 = roc_13w_pct.loc[latest_dt, ticker]
-        r26 = roc_26w_pct.loc[latest_dt, ticker]
-        tgt_w = float(target_weights.loc[latest_dt, ticker])
-        caut_w = float(caution_weights.loc[latest_dt, ticker])
+        price = live_prices[ticker]
+        sma_val = live_sma40[ticker]
+        pct_vs = live_pct_vs[ticker]
+        r13 = live_roc_13w[ticker]
+        tgt_w = float(target_w_map[ticker])
+        caut_w = float(caution_w_map[ticker])
 
         if ticker == CASH_TICKER:
-            go_pct = None
-            sp_pct = None
-            mult_pct = None
-            boost_pct = 0.0
-            trend_label = "Dry Powder"
-            if credit_alarm and caut_w > tgt_w + 1e-6:
-                note = "Absorbs defensive cuts & credit-alarm buffer"
-            elif tgt_w >= 0.40:
-                note = "Primary ballast — protect capital in T-Bills"
-            else:
-                note = "Minimal cash reserve — stay deployed in leaders"
+            trend_label = "Low risk"
+            is_down = False
+            is_watch = False
+            note = "Holds whatever the other targets give up"
         else:
-            go_val = gmma_order.loc[latest_dt, ticker]
-            sp_val = gmma_spread_pct.loc[latest_dt, ticker]
-            mult_val = float(trend_mult.loc[latest_dt, ticker])
-            boost_val = float(leader_boosts.loc[latest_dt, ticker])
-            go_pct = None if pd.isna(go_val) else float(go_val) * 100.0
-            sp_pct = None if pd.isna(sp_val) else float(sp_val)
-            mult_pct = mult_val * 100.0
-            boost_pct = boost_val * 100.0
-            trend_label = _classify_trend_label(mult_val)
-
-            if trend_label in ("Full Bull", "Bullish"):
-                note = "Strong Guppy ribbon + positive momentum"
-            elif trend_label == "Mixed / Turning":
-                note = "Partial trend alignment — scale cautiously"
-            elif trend_label == "Weakening":
-                note = "Momentum fading — trim toward SHY"
+            is_down = bool(live_down_2wk[ticker])
+            is_watch = bool(live_below_1wk[ticker]) and not is_down
+            if is_down:
+                trend_label = "Falling"
+                note = "At or below its average on the last two Wednesday closes, so its target is halved. A buy only tops up to that smaller target"
+            elif is_watch:
+                trend_label = "Watch"
+                note = "One Wednesday below its average. Full target unless next week confirms"
             else:
-                note = "Broken ribbon & negative ROC — step aside into SHY"
-
-            if boost_pct > 0.05:
-                note += f" (+{boost_pct:.1f}% leader rotation)"
+                trend_label = "Rising"
+                note = "Full target"
 
         assets.append(
             {
@@ -958,13 +1187,12 @@ def build_weekly_action_ticket(
                 "label": cfg["label"],
                 "role": cfg["role"],
                 "price": None if pd.isna(price) else float(price),
-                "gmma_order_pct": go_pct,
-                "gmma_spread_pct": sp_pct,
+                "price_date": price_dates[ticker].strftime("%Y-%m-%d"),
+                "sma40": None if pd.isna(sma_val) else float(sma_val),
+                "pct_vs_sma40": None if pd.isna(pct_vs) else float(pct_vs),
+                "downtrend_2wk": is_down,
+                "watch_1wk": is_watch,
                 "roc_13w_pct": None if pd.isna(r13) else float(r13),
-                "roc_26w_pct": None if pd.isna(r26) else float(r26),
-                "ret_13w_pct": None if pd.isna(r13) else float(r13),
-                "trend_mult_pct": mult_pct,
-                "leader_boost_pct": boost_pct,
                 "trend_label": trend_label,
                 "target_weight": round(tgt_w, 4),
                 "caution_weight": round(caut_w, 4),
@@ -973,10 +1201,21 @@ def build_weekly_action_ticket(
         )
 
     return {
-        "as_of_date": latest_dt.strftime("%Y-%m-%d"),
+        "as_of_date": market_as_of_date,
+        "macro_as_of_date": macro_as_of_date,
+        "market_as_of_date": market_as_of_date,
+        "trend_as_of_date": trend_as_of_date,
+        "oldest_price_date": oldest_price_date.strftime("%Y-%m-%d"),
+        "block_reasons": block_reasons,
+        "macro_lag_days": macro_lag_days,
+        "macro_is_stale": macro_is_stale,
+        "is_provisional": is_provisional,
+        "provisional_weeks": provisional_weeks,
+        "rebal_tol_pct": rebal_tol_pct,
+        "gld_downtrend": gld_downtrend,
         "regime": regime,
-        "effective_regime": effective_regime,
-        "inflection_rescued": inflection_rescued,
+        "effective_regime": regime,
+        "inflection_rescued": False,
         "regime_weeks": regime_weeks,
         "regime_changed": regime_changed,
         "credit_alarm": credit_alarm,
@@ -990,32 +1229,52 @@ def build_weekly_action_ticket(
     }
 
 
+def append_ticket_log(ticket: Dict[str, Any], built_utc: str, output_path: Path = TICKET_LOG_PATH) -> None:
+    """Append the ticket exactly as shown, so live advice can be checked against results later."""
+    use_caution = bool(ticket["credit_alarm"])
+    row: Dict[str, Any] = {
+        "built_utc": built_utc,
+        "macro_date": ticket["macro_as_of_date"],
+        "trend_date": ticket["trend_as_of_date"],
+        "oldest_price_date": ticket["oldest_price_date"],
+        "regime": ticket["regime"],
+        "regime_weeks": ticket["regime_weeks"],
+        "credit_alarm": use_caution,
+        "status": ticket["action_status"],
+        "block_reasons": "; ".join(ticket["block_reasons"]),
+    }
+    for a in ticket["assets"]:
+        safe = a["ticker"].lower().replace("-", "_")
+        row[f"{safe}_price"] = None if a["price"] is None else round(a["price"], 4)
+        row[f"{safe}_target_pct"] = round((a["caution_weight"] if use_caution else a["target_weight"]) * 100.0, 2)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([row]).to_csv(
+        output_path, mode="a", header=not output_path.is_file(), index=False, encoding="utf-8"
+    )
+
+
 def export_allocation_history(
     liq_df: pd.DataFrame,
     alloc_data: Dict[str, Any],
     backtest: Dict[str, Any],
     output_path: Path = ALLOCATION_HISTORY_PATH,
 ) -> None:
-    """Export weekly V3 allocation signals, weights, and backtest equity curves to CSV."""
+    """Export weekly V2 allocation signals, weights, and backtest equity curves to CSV."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     idx = liq_df.index
     out = pd.DataFrame(index=idx)
     out.index.name = "date"
     out["regime"] = liq_df["regime"]
-    out["effective_regime"] = alloc_data["effective_regimes"]
-    out["inflection_rescued"] = alloc_data["inflection_rescued"].astype(bool)
     if "credit_alarm" in liq_df.columns:
         out["credit_alarm"] = liq_df["credit_alarm"].astype(bool)
 
     for ticker in ASSET_TICKERS:
         safe = ticker.lower().replace("-", "_")
         out[f"{safe}_price"] = alloc_data["px_sig"][ticker].round(4)
-        out[f"{safe}_gmma_order_pct"] = (alloc_data["gmma_order"][ticker] * 100.0).round(2)
-        out[f"{safe}_gmma_spread_pct"] = alloc_data["gmma_spread_pct"][ticker].round(2)
-        out[f"{safe}_roc_13w_pct"] = alloc_data["roc_13w_pct"][ticker].round(2)
-        out[f"{safe}_roc_26w_pct"] = alloc_data["roc_26w_pct"][ticker].round(2)
+        out[f"{safe}_sma40"] = alloc_data["sma40"][ticker].round(4)
+        out[f"{safe}_pct_vs_sma40"] = alloc_data["pct_vs_sma40"][ticker].round(2)
         if ticker != CASH_TICKER:
-            out[f"{safe}_trend_mult_pct"] = (alloc_data["trend_mult"][ticker] * 100.0).round(2)
+            out[f"{safe}_downtrend_2wk"] = alloc_data["downtrend_2wk"][ticker].astype(bool)
         out[f"{safe}_target_w"] = (alloc_data["target_weights"][ticker] * 100.0).round(2)
         out[f"{safe}_caution_w"] = (alloc_data["caution_weights"][ticker] * 100.0).round(2)
 
@@ -1055,7 +1314,6 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
     dyn_dd = dyn["drawdown_pct"]
     sta_dd = sta["drawdown_pct"]
     regimes = backtest["regimes"]
-    cost_bps = backtest.get("cost_bps", TRADING_COST_BPS)
 
     fig = make_subplots(
         rows=2,
@@ -1065,13 +1323,13 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
         row_heights=[0.65, 0.35],
         subplot_titles=(
             (
-                f"Growth of $100 (Fri Close, net {cost_bps:.0f} bps): "
-                f"V3 {dyn['cagr_pct']:.1f}% CAGR (Calmar {dyn['calmar']:.2f}) vs "
-                f"Static {sta['cagr_pct']:.1f}% CAGR (Calmar {sta['calmar']:.2f})"
+                f"Growth of $100, before tax: "
+                f"This system {dyn['cagr_pct']:.1f}%/yr vs "
+                f"Fixed mix {sta['cagr_pct']:.1f}%/yr"
             ),
             (
-                f"Underwater Drawdown (%): "
-                f"V3 Max {dyn['max_dd_pct']:.1f}% vs Static Max {sta['max_dd_pct']:.1f}%"
+                f"Drop from peak (%): "
+                f"This system {dyn['max_dd_pct']:.1f}% vs Fixed mix {sta['max_dd_pct']:.1f}%"
             ),
         ),
     )
@@ -1099,9 +1357,9 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
             x=dyn_eq.index,
             y=dyn_eq,
             mode="lines",
-            name=f"V3 Liquidity + Guppy + ROC (10% drift, net {cost_bps:.0f}bps)",
+            name="This system",
             line=dict(color="#38bdf8", width=2.4),
-            hovertemplate="%{x|%Y-%m-%d}<br>V3: $%{y:.1f}<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>This system: $%{y:.1f}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -1111,9 +1369,9 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
             x=sta_eq.index,
             y=sta_eq,
             mode="lines",
-            name=f"Static Benchmark (10% drift, net {cost_bps:.0f}bps)",
+            name="Fixed mix",
             line=dict(color="#94a3b8", width=1.9, dash="dash"),
-            hovertemplate="%{x|%Y-%m-%d}<br>Static: $%{y:.1f}<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Fixed mix: $%{y:.1f}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -1125,12 +1383,12 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
             x=dyn_dd.index,
             y=dyn_dd,
             mode="lines",
-            name="V3 Drawdown",
+            name="This system drop",
             fill="tozeroy",
             fillcolor="rgba(56, 189, 248, 0.16)",
             line=dict(color="#38bdf8", width=1.8),
             showlegend=False,
-            hovertemplate="%{x|%Y-%m-%d}<br>V3 DD: %{y:.1f}%<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>This system: %{y:.1f}%<extra></extra>",
         ),
         row=2,
         col=1,
@@ -1140,10 +1398,10 @@ def build_backtest_figure(backtest: Dict[str, Any]) -> go.Figure:
             x=sta_dd.index,
             y=sta_dd,
             mode="lines",
-            name="Static Drawdown",
+            name="Fixed mix drop",
             line=dict(color="#f59e0b", width=1.6, dash="dot"),
             showlegend=False,
-            hovertemplate="%{x|%Y-%m-%d}<br>Static DD: %{y:.1f}%<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Fixed mix: %{y:.1f}%<extra></extra>",
         ),
         row=2,
         col=1,

@@ -1,12 +1,15 @@
-"""Howell Balance-Sheet Capacity (V4) & V3 Guppy/ROC Capital Allocation Cockpit.
+"""Howell-inspired global liquidity monitor and weekly allocation page.
 
-Models global liquidity after Michael Howell's (CrossBorder Capital) framework:
+An approximation built from free public data. It is NOT Michael Howell's (CrossBorder
+Capital) model: it leaves out China's central bank and private collateral data.
+
   - Shadow Monetary Base Velocity (40%): G3 Central Banks (US Net Liq + ECB USD +
       BoJ USD) + Foreign Official Treasury Custody (WMTSECL1) + Shadow Money Market
       Pool (WRMFNS). Scored on 55% 6M ROC + 45% 3M ROC percentiles.
   - Collateral Multiplier & Shadow Leverage Velocity (35%):
       Collateral Multiplier = 1 / (1 + MOVE / 100) from daily ICE BofA ^MOVE
-      (falls back to 20D trading-day DGS10 realized vol when unavailable).
+      (switches cleanly across the FULL history to 20D trading-day DGS10 realized vol
+      if ^MOVE coverage is insufficient or stale — never splices two scales).
       Scored on 45% CM 6M ROC + 20% CM 3M ROC + 35% NFCILEVERAGE 26W chg (inv).
   - Offshore USD & Plumbing Stress Guard (25%):
       35% Broad USD 6M ROC (inv) + 25% ^MOVE level (inv) + 20% BAA10Y (inv) +
@@ -16,18 +19,24 @@ Anti-whipsaw regime confirmation:
   - Hysteresis deadbands (Expansion hold >=55, Contraction hold <45, Stress hold <25)
   - 2-week consecutive confirmation required to switch regimes, except acute Stress (<12).
 
+Historical publication-lag hygiene:
+  - Shifts JPNASSETS (+35d) and DTWEXBGS (+5d) forward to approximate release dates.
+    WRMFNS follows the real H.6 calendar: monthly on the fourth Tuesday since Feb 2021
+    (+16d before that). Retrospective Chicago Fed NFCI/NFCILEVERAGE revisions
+    are not modeled.
+
 Tactical watch series (BAMLH0A3HYC, SOFR, DFF, SOFRVOL) drive the live Credit Alarm
 and repo-volume display without distorting the 10-year composite score.
 
-When market prices are available (via `allocation_engine`), also renders the
-V3 (Howell Liquidity + Weekly GMMA + 13W/26W ROC + Leader Rotation) Weekly Action
-Ticket, interactive deposit calculator, and point-in-time backtest into `docs/index.html`.
+Renders one weekly instruction, the holdings calculator and the backtest into
+`docs/index.html`. Orders are hidden when the page or any price is too old.
 
 Writes:
   - data/liquidity_history.csv
   - data/move_history.csv (via allocation_engine)
   - data/market_prices.csv (via allocation_engine)
   - data/allocation_history.csv (via allocation_engine)
+  - data/ticket_log.csv (one row per ticket shown, via allocation_engine)
   - docs/index.html
 """
 
@@ -64,8 +73,20 @@ CREDIT_ALARM_CCC_OAS_PCT = 10.0
 CREDIT_ALARM_SOFR_EFFR_BPS = 15.0
 
 MAX_WEEKLY_STALE_DAYS = 14
-MAX_LAGGED_WEEKLY_STALE_DAYS = 30
-MAX_MONTHLY_STALE_DAYS = 65
+MAX_LAGGED_WEEKLY_STALE_DAYS = 60  # H.6 is monthly: its newest week is normally 16-51 days old
+MAX_MONTHLY_STALE_DAYS = 75  # Dated the 1st, released early the next month (up to ~66 days)
+WALCL_WARN_STALE_DAYS = 9
+MAX_WALCL_CLOCK_STALE_DAYS = 16
+MOVE_MIN_COVERAGE_RATIO = 0.90
+
+# Approximate real-world FRED release lags (calendar days) for lagged series
+PUBLICATION_LAG_DAYS: Dict[str, int] = {
+    "JPNASSETS": 35,  # Monthly BOJ balance sheet released ~next month
+    "WRMFNS": 16,     # Only before Feb 2021; see h6_available_dates for the monthly calendar
+    "DTWEXBGS": 5,    # Weekly Monday release for prior week
+}
+
+H6_MONTHLY_START = pd.Timestamp("2021-02-01")  # H.6 went from weekly to monthly on 2021-02-23
 
 DATA_OUTPUT_PATH = Path("data") / "liquidity_history.csv"
 HTML_OUTPUT_PATH = Path("docs") / "index.html"
@@ -340,14 +361,27 @@ def validate_freshness(
     max_weekly_stale_days: int = MAX_WEEKLY_STALE_DAYS,
     max_lagged_weekly_stale_days: int = MAX_LAGGED_WEEKLY_STALE_DAYS,
     max_monthly_stale_days: int = MAX_MONTHLY_STALE_DAYS,
+    as_of_date: Optional[pd.Timestamp] = None,
+    max_walcl_clock_stale_days: int = MAX_WALCL_CLOCK_STALE_DAYS,
 ) -> None:
-    """Fail loudly if any core FRED series is missing or stale relative to WALCL."""
+    """Fail loudly if any core FRED series is missing/stale vs WALCL or WALCL is stale vs clock."""
     walcl = raw_series.get("WALCL")
     if walcl is None or walcl.empty:
         raise RuntimeError("Core series 'WALCL' is missing or empty.")
 
     walcl_last = walcl.index.max()
     stale_errors = []
+
+    if as_of_date is not None:
+        as_of_ts = pd.Timestamp(as_of_date)
+        if as_of_ts.tzinfo is not None:
+            as_of_ts = as_of_ts.tz_convert("UTC").tz_localize(None)
+        as_of_ts = as_of_ts.normalize()
+        clock_age = (as_of_ts - walcl_last).days
+        if clock_age > max_walcl_clock_stale_days:
+            stale_errors.append(
+                f"WALCL: last obs {walcl_last.date()} is {clock_age}d behind today ({as_of_ts.date()}), limit {max_walcl_clock_stale_days}d"
+            )
 
     for series_id in sorted(CORE_DAILY_WEEKLY_SERIES):
         s = raw_series.get(series_id)
@@ -384,6 +418,23 @@ def validate_freshness(
 
     if stale_errors:
         raise RuntimeError("FRED freshness check failed:\n  - " + "\n  - ".join(stale_errors))
+
+
+def h6_available_dates(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Map each WRMFNS week (ending Monday) to the date it was actually published.
+
+    Since Feb 2021 all weeks that start in a month are released together on the fourth
+    Tuesday of the following month. Earlier weeks use the old ~16-day lag.
+    """
+    out = []
+    for obs in index:
+        if obs < H6_MONTHLY_START:
+            out.append(obs + pd.Timedelta(days=PUBLICATION_LAG_DAYS["WRMFNS"]))
+            continue
+        month = (obs - pd.Timedelta(days=6)).replace(day=1) + pd.DateOffset(months=1)
+        first_tuesday = month + pd.Timedelta(days=(1 - month.dayofweek) % 7)
+        out.append(first_tuesday + pd.Timedelta(days=21))
+    return pd.DatetimeIndex(out)
 
 
 def rolling_percentile_rank(
@@ -520,21 +571,42 @@ def build_liquidity_dataset(
     raw_series: Dict[str, pd.Series],
     check_freshness: bool = True,
     move_series: Optional[pd.Series] = None,
+    apply_publication_lags: bool = True,
+    as_of_date: Optional[pd.Timestamp] = None,
 ) -> pd.DataFrame:
-    """Align raw FRED series & ^MOVE to WALCL Wednesdays and compute Howell V4 scores."""
+    """Align raw FRED series & ^MOVE to WALCL Wednesdays and compute Howell-inspired scores.
+
+    When `apply_publication_lags` is True, shifts JPNASSETS (+35d), WRMFNS (H.6 calendar), and
+    DTWEXBGS (+5d) forward before calendar-day alignment so historical backtests reflect
+    approximate release availability. Uses unshifted JPNASSETS max date for `is_provisional`.
+    Never splices ^MOVE and DGS10 realized vol inside the same rolling percentile window.
+    """
     if check_freshness:
-        validate_freshness(raw_series)
+        validate_freshness(raw_series, as_of_date=as_of_date)
     elif "WALCL" not in raw_series or raw_series["WALCL"].empty:
         raise ValueError("WALCL series is required and cannot be empty.")
 
     converted: Dict[str, pd.Series] = {}
     for series_id, (col_name, divisor) in FRED_SERIES.items():
         s = raw_series.get(series_id, pd.Series(dtype="float64"))
-        converted[col_name] = s / divisor if not s.empty else pd.Series(dtype="float64")
+        if s.empty:
+            converted[col_name] = pd.Series(dtype="float64")
+            continue
+        s_conv = s / divisor
+        if apply_publication_lags and series_id in PUBLICATION_LAG_DAYS:
+            s_conv = s_conv.copy()
+            if series_id == "WRMFNS":
+                s_conv = s_conv.sort_index()
+                s_conv.index = h6_available_dates(s_conv.index)
+            else:
+                s_conv.index = s_conv.index + pd.Timedelta(days=PUBLICATION_LAG_DAYS[series_id])
+            s_conv = s_conv[~s_conv.index.duplicated(keep="last")].sort_index()
+        converted[col_name] = s_conv
 
+    walcl_dates = raw_series["WALCL"].index.sort_values()
     non_empty = [s for s in converted.values() if not s.empty]
-    min_date = min(s.index.min() for s in non_empty)
-    max_date = max(s.index.max() for s in non_empty)
+    min_date = min(min(s.index.min() for s in non_empty), walcl_dates.min())
+    max_date = max(max(s.index.max() for s in non_empty), walcl_dates.max())
     daily_index = pd.date_range(start=min_date, end=max_date, freq="D")
 
     monthly_cols = {FRED_SERIES[sid][0] for sid in CORE_MONTHLY_SERIES}
@@ -545,9 +617,9 @@ def build_liquidity_dataset(
             daily_df[col_name] = np.nan
             continue
         if col_name in monthly_cols:
-            limit = MAX_MONTHLY_STALE_DAYS
+            limit = MAX_MONTHLY_STALE_DAYS + (PUBLICATION_LAG_DAYS["JPNASSETS"] if apply_publication_lags else 0)
         elif col_name in lagged_weekly_cols:
-            limit = MAX_LAGGED_WEEKLY_STALE_DAYS
+            limit = MAX_LAGGED_WEEKLY_STALE_DAYS + (PUBLICATION_LAG_DAYS["WRMFNS"] if apply_publication_lags else 0)
         else:
             limit = MAX_WEEKLY_STALE_DAYS
         daily_df[col_name] = s.reindex(daily_index).ffill(limit=limit)
@@ -567,21 +639,36 @@ def build_liquidity_dataset(
     else:
         daily_df["dgs10_vol_bps"] = np.nan
 
+    # Non-splicing ^MOVE check: only use ^MOVE if it covers >=90% of WALCL dates AND
+    # reaches within MAX_WEEKLY_STALE_DAYS of the latest WALCL date. Otherwise use
+    # dgs10_vol_bps across the ENTIRE history so one rolling percentile never mixes scales.
+    use_move = False
+    move_col = pd.Series(np.nan, index=daily_index, dtype="float64")
     if move_series is not None and not move_series.empty:
-        mv = move_series.sort_index()
+        mv = move_series.dropna().sort_index()
         mv = mv[~mv.index.duplicated(keep="last")]
-        daily_df["move_index"] = mv.reindex(daily_index).ffill(limit=MAX_WEEKLY_STALE_DAYS)
-    else:
-        daily_df["move_index"] = np.nan
+        if not mv.empty:
+            mv_re = mv.reindex(daily_index).ffill(limit=MAX_WEEKLY_STALE_DAYS)
+            mv_on_walcl = mv_re.reindex(walcl_dates)
+            coverage = float(mv_on_walcl.notna().mean()) if len(walcl_dates) > 0 else 0.0
+            tail_age_days = (walcl_dates.max() - mv.index.max()).days
+            if coverage >= MOVE_MIN_COVERAGE_RATIO and tail_age_days <= MAX_WEEKLY_STALE_DAYS:
+                use_move = True
+                move_col = mv_re
+    daily_df["move_index"] = move_col
 
-    walcl_dates = converted["fed_assets_bn"].index.sort_values()
     df = daily_df.reindex(walcl_dates).copy()
     df.index.name = "date"
 
-    # Fall back seamlessly to 20D realized 10Y yield volatility wherever ^MOVE is absent
-    df["move_index"] = df["move_index"].fillna(df["dgs10_vol_bps"])
+    if use_move:
+        # Interior holiday gaps only; head/tail never spliced with a different scale
+        df["move_index"] = df["move_index"].ffill().bfill()
+        move_source = "^MOVE"
+    else:
+        df["move_index"] = df["dgs10_vol_bps"]
+        move_source = "DGS10 20D Vol (Full Fallback)"
 
-    # Central Bank Balance Sheets & Howell Shadow Monetary Base (Billions of USD)
+    # Central Bank Balance Sheets & Shadow Monetary Base (Billions of USD)
     df["us_net_liq_bn"] = df["fed_assets_bn"] - df["tga_bn"] - df["rrp_bn"]
     df["ecb_usd_bn"] = df["ecb_assets_eur_bn"] * df["eur_usd"]
     df["boj_usd_bn"] = df["boj_assets_jpy_bn"] / df["jpy_per_usd"]
@@ -607,7 +694,7 @@ def build_liquidity_dataset(
         df["g3_liquidity_bn"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
 
-    # Howell Pillar 1 (40%): Shadow Monetary Base Velocity (55% 6M ROC + 45% 3M ROC)
+    # Pillar 1 (40%): Shadow Monetary Base Velocity (55% 6M ROC + 45% 3M ROC)
     s_smb6 = rolling_percentile_rank(
         df["smb_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
@@ -616,7 +703,7 @@ def build_liquidity_dataset(
     )
     df["smb_score"] = 0.55 * s_smb6 + 0.45 * s_smb3
 
-    # Howell Pillar 2 (35%): Collateral Multiplier & Shadow Leverage Velocity
+    # Pillar 2 (35%): Collateral Multiplier & Shadow Leverage Velocity
     s_cm6 = rolling_percentile_rank(
         df["cm_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=False
     )
@@ -628,7 +715,7 @@ def build_liquidity_dataset(
     )
     df["capacity_score"] = 0.45 * s_cm6 + 0.20 * s_cm3 + 0.35 * s_lev_chg
 
-    # Howell Pillar 3 (25%): Offshore USD & Plumbing Stress Guard (inverted: higher = looser)
+    # Pillar 3 (25%): Offshore USD & Plumbing Stress Guard (inverted: higher = looser)
     s_usd_roc = rolling_percentile_rank(
         df["usd_6m_roc_pct"], window=ROLLING_PCT_WEEKS, min_periods=MIN_PCT_PERIODS, invert=True
     )
@@ -650,7 +737,7 @@ def build_liquidity_dataset(
     df["inflection_score"] = 0.60 * s_smb3 + 0.40 * s_cm3
     df["stress_score"] = df["plumbing_score"]
 
-    # Howell Balance-Sheet Capacity Composite (0-100)
+    # Balance-Sheet Capacity Composite (0-100)
     df["composite"] = (
         0.40 * df["smb_score"]
         + 0.35 * df["capacity_score"]
@@ -674,7 +761,9 @@ def build_liquidity_dataset(
     if valid.empty:
         for col in ("raw_regime", "regime", "regime_weeks", "regime_changed"):
             valid[col] = pd.Series(dtype="object")
-        return valid[CSV_COLUMNS].copy()
+        out_empty = valid[CSV_COLUMNS].copy()
+        out_empty.attrs["move_source"] = move_source
+        return out_empty
 
     valid["raw_regime"] = valid.apply(classify_regime, axis=1)
     confirmed = classify_confirmed_regimes(valid)
@@ -682,7 +771,9 @@ def build_liquidity_dataset(
     valid["regime_weeks"] = confirmed["regime_weeks"].astype(int)
     valid["regime_changed"] = confirmed["regime_changed"].astype(bool)
 
-    return valid[CSV_COLUMNS].copy()
+    out_df = valid[CSV_COLUMNS].copy()
+    out_df.attrs["move_source"] = move_source
+    return out_df
 
 
 def export_csv(df: pd.DataFrame, output_path: Path = DATA_OUTPUT_PATH) -> None:
@@ -733,8 +824,8 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         vertical_spacing=0.07,
         row_heights=[0.40, 0.30, 0.30],
         subplot_titles=(
-            f"Howell Balance-Sheet Capacity Composite (0–100) — Latest: {latest_comp:.1f}",
-            "Howell 3 Pillars: Shadow Monetary Base (40%) · Collateral Mult & Leverage (35%) · Plumbing (25%)",
+            f"Liquidity score (0–100) — Latest: {latest_comp:.1f}",
+            "Three parts: Shadow Monetary Base (40%) · Collateral Mult & Leverage (35%) · Plumbing (25%)",
             "Shadow Monetary Base & Balance-Sheet Funding Pools ($ Trillions)",
         ),
     )
@@ -749,9 +840,9 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
             x=final_df.index,
             y=final_df["composite"],
             mode="lines",
-            name="Composite — Finalized Howell",
+            name="Liquidity score",
             line=dict(color="#38bdf8", width=2.4),
-            hovertemplate="%{x|%Y-%m-%d}<br>Howell Composite: %{y:.1f} / 100<extra></extra>",
+            hovertemplate="%{x|%Y-%m-%d}<br>Liquidity score: %{y:.1f} / 100<extra></extra>",
         ),
         row=1,
         col=1,
@@ -770,7 +861,7 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
                 name="Provisional (BOJ monthly lag)",
                 line=dict(color="#7dd3fc", width=2.2, dash="dash"),
                 marker=dict(size=5.0, color="#7dd3fc"),
-                hovertemplate="%{x|%Y-%m-%d}<br>Howell Composite (BOJ lag): %{y:.1f} / 100<extra></extra>",
+                hovertemplate="%{x|%Y-%m-%d}<br>Liquidity score (Japan data lags): %{y:.1f} / 100<extra></extra>",
             ),
             row=1,
             col=1,
@@ -793,7 +884,7 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
         col=1,
     )
 
-    # Panel 2: Howell Three Pillar Breakdown (0-100)
+    # Panel 2: Three Pillar Breakdown (0-100)
     fig.add_hline(y=50, line_width=1, line_dash="dot", line_color="#475569", row=2, col=1)
     fig.add_trace(
         go.Scatter(
@@ -982,195 +1073,319 @@ def build_dashboard_figure(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def _render_action_and_calculator_section(allocation_bundle: Dict[str, Any]) -> tuple[str, str]:
-    """Build Section 1 HTML (Weekly Action Ticket + Deposit Split Calculator) and JS."""
-    ticket = allocation_bundle["ticket"]
-    level = ticket["action_level"]
-    if level == "alert":
-        banner_fg, banner_bg, banner_border = "#fca5a5", "rgba(239, 68, 68, 0.14)", "#ef4444"
-    elif level == "deploy":
-        banner_fg, banner_bg, banner_border = "#6ee7b7", "rgba(16, 185, 129, 0.14)", "#10b981"
-    else:
-        banner_fg, banner_bg, banner_border = "#bae6fd", "rgba(56, 189, 248, 0.12)", "#38bdf8"
+def _render_action_and_calculator_section(
+    allocation_bundle: Dict[str, Any], built_at: Optional[datetime] = None
+) -> tuple[str, str]:
+    """Build Section 1: one instruction box, holdings entry, and the reasons underneath.
 
+    The server-rendered page never contains an order. Orders appear only once the browser has
+    checked the page's age, the price ages and that holdings were confirmed today.
+    """
+    import allocation_engine as ae
+
+    ticket = allocation_bundle["ticket"]
+    built = built_at or datetime.now(timezone.utc)
+    colors = {
+        "alert": ("#fca5a5", "rgba(239, 68, 68, 0.14)", "#ef4444"),
+        "deploy": ("#6ee7b7", "rgba(16, 185, 129, 0.14)", "#10b981"),
+    }
+    banner_fg, banner_bg, banner_border = colors.get(
+        ticket["action_level"], ("#bae6fd", "rgba(56, 189, 248, 0.12)", "#38bdf8")
+    )
     credit_alarm = bool(ticket["credit_alarm"])
-    inflection_rescued = bool(ticket.get("inflection_rescued", False))
     checked_attr = " checked" if credit_alarm else ""
+    rebal_tol_pct = int(ticket["rebal_tol_pct"])
+
+    price_cls = "pill-red" if ticket["block_reasons"] else "pill-green"
+    pills = [
+        f'<span class="pill {price_cls}">Oldest price: {html.escape(ticket["oldest_price_date"])}</span>',
+        f'<span class="pill pill-muted">Trends: Wednesday close {html.escape(ticket["trend_as_of_date"])}</span>',
+        f'<span class="pill {"pill-amber" if ticket["macro_is_stale"] else "pill-muted"}">'
+        f'Liquidity data: {html.escape(ticket["macro_as_of_date"])}</span>',
+    ]
+    if ticket["is_provisional"]:
+        pills.append('<span class="pill pill-muted">Japan data is monthly and lags</span>')
+
     alarm_note = ""
     if ticket["credit_alarm_reasons"]:
         reasons = "; ".join(html.escape(r) for r in ticket["credit_alarm_reasons"])
-        alarm_note = f'<div class="alarm-note">Active Credit Alarm triggers: {reasons}.</div>'
-    rescue_note = ""
-    if inflection_rescued:
-        rescue_note = (
-            '<div class="rescue-note">'
-            '<span class="pill pill-green">Inflection Rescue</span> '
-            '3M G3 liquidity surged &ge;70th percentile &mdash; upgraded Stress / Risk-Off to Neutral / Chop early.'
-            '</div>'
-        )
+        alarm_note = f'<div class="alarm-note">Credit Alarm is on (experimental): {reasons}.</div>'
 
+    holding_inputs = []
     rows_html = []
     js_assets = []
+    pill_for = {"Rising": "pill-green", "Watch": "pill-amber", "Falling": "pill-red"}
     for asset in ticket["assets"]:
         ticker = asset["ticker"]
         safe_id = ticker.lower().replace("-", "_")
-        price_str = _fmt_num(asset["price"], ",.2f", prefix="$")
-        go_pct = asset.get("gmma_order_pct")
-        sp_pct = asset.get("gmma_spread_pct")
-        r13 = asset.get("roc_13w_pct")
-        r26 = asset.get("roc_26w_pct")
-        mult_pct = asset.get("trend_mult_pct")
-        tgt_pct = asset["target_weight"] * 100.0
         active_w = asset["caution_weight"] if credit_alarm else asset["target_weight"]
-
         tlabel = asset["trend_label"]
-        if tlabel in ("Full Bull", "Bullish"):
-            tpill_cls = "pill-green"
-        elif tlabel in ("Mixed / Turning", "Weakening"):
-            tpill_cls = "pill-amber"
-        elif tlabel == "Bearish":
-            tpill_cls = "pill-red"
-        else:
-            tpill_cls = "pill-muted"
-
-        if ticker == "SHY":
-            detail_html = f"13W: {html.escape(_fmt_num(r13, '+.1f', suffix='%'))}<div class=\"cell-sub\">26W: {html.escape(_fmt_num(r26, '+.1f', suffix='%'))}</div>"
-            scale_html = "&mdash;"
-        else:
-            go_str = _fmt_num(go_pct, ".0f", suffix="%")
-            sp_str = _fmt_num(sp_pct, "+.1f", suffix="%")
-            r13_str = _fmt_num(r13, "+.1f", suffix="%")
-            r26_str = _fmt_num(r26, "+.1f", suffix="%")
-            detail_html = (
-                f"GMMA {html.escape(go_str)} ({html.escape(sp_str)})"
-                f"<div class=\"cell-sub\">ROC 13W {html.escape(r13_str)} &middot; 26W {html.escape(r26_str)}</div>"
+        avg_html = ""
+        if ticker != "SHY":
+            avg_html = (
+                f'<div class="cell-sub">Price vs 40-week average: '
+                f'{html.escape(_fmt_num(asset.get("pct_vs_sma40"), "+.1f", suffix="%"))}</div>'
             )
-            scale_html = html.escape(_fmt_num(mult_pct, ".0f", suffix="%"))
-
+        holding_inputs.append(
+            f"""<label class="field"><span>{html.escape(asset['label'])} <code>{html.escape(ticker)}</code></span>
+              <input class="holding-input" id="holding-{safe_id}" type="number" min="0" step="any" value="0" inputmode="decimal" /></label>"""
+        )
         rows_html.append(
             f"""<tr>
-              <td><strong>{html.escape(asset['label'])}</strong><div class="cell-sub">{html.escape(asset['role'])}</div></td>
-              <td><code>{html.escape(ticker)}</code></td>
-              <td class="num">{html.escape(price_str)}</td>
-              <td><span class="pill {tpill_cls}">{html.escape(tlabel)}</span></td>
-              <td class="num">{detail_html}</td>
-              <td class="num">{scale_html}</td>
-              <td class="num">{tgt_pct:.1f}%</td>
-              <td class="num highlight-cell"><span id="alloc-pct-{safe_id}">{active_w * 100.0:.1f}%</span><div class="cell-sub" id="alloc-usd-{safe_id}">${active_w * 1000.0:,.0f}</div></td>
+              <td><strong>{html.escape(asset['label'])}</strong> <code>{html.escape(ticker)}</code><div class="cell-sub">{html.escape(asset['role'])}</div></td>
+              <td class="num">{html.escape(_fmt_num(asset["price"], ",.2f", prefix="$"))}<div class="cell-sub">{html.escape(asset['price_date'])}</div></td>
+              <td><span class="pill {pill_for.get(tlabel, 'pill-muted')}">{html.escape(tlabel)}</span>{avg_html}</td>
+              <td class="num" id="alloc-pct-{safe_id}">{active_w * 100.0:.1f}%</td>
+              <td class="num" id="own-pct-{safe_id}">&ndash;</td>
+              <td class="num" id="target-usd-{safe_id}">&ndash;</td>
+              <td class="num" id="trade-order-{safe_id}">&ndash;</td>
               <td class="note-cell">{html.escape(asset['action_note'])}</td>
             </tr>"""
         )
         js_assets.append(
             {
                 "id": safe_id,
+                "ticker": ticker,
                 "target": round(float(asset["target_weight"]), 6),
                 "caution": round(float(asset["caution_weight"]), 6),
             }
         )
 
+    config = {
+        "assets": js_assets,
+        "driftLimit": rebal_tol_pct / 100.0,
+        "limitMult": ae.ASSET_LIMIT_MULT,
+        "limitAdd": ae.ASSET_LIMIT_ADD,
+        "builtAt": built.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "maxPageAgeDays": ae.MAX_PAGE_AGE_DAYS,
+        "blockReasons": ticket["block_reasons"],
+    }
+
     section_html = f"""
     <section class="panel-section">
-      <div class="section-head">
-        <div>
-          <h2>1. Weekly Allocation Action Ticket</h2>
-          <p class="section-sub">V3 Macro Liquidity + Weekly Guppy Ribbon (GMMA) + 13W/26W ROC Momentum &middot; Active Drawdown-First Allocation (10% Drift Band)</p>
-        </div>
-        <div class="calc-controls">
-          <label class="deposit-label" for="deposit-input">Weekly New Cash ($)</label>
-          <input id="deposit-input" type="number" min="0" step="50" value="1000" inputmode="decimal" />
-          <label class="toggle-label">
-            <input id="caution-toggle" type="checkbox"{checked_attr} />
-            Apply Credit Alarm extra caution
-          </label>
-        </div>
+      <div class="today-box today-wait" id="today-box" role="status" aria-live="polite">
+        <div class="today-title" id="today-title">Today: enter your holdings to get your instruction</div>
+        <div class="today-body" id="today-body">Orders need JavaScript. If nothing changes when you type below, do not trade from this page.</div>
       </div>
 
-      <div class="action-banner" style="color:{banner_fg};background:{banner_bg};border-color:{banner_border};">
-        <div class="action-headline">{html.escape(ticket['action_headline'])}</div>
-        <div class="action-body">{html.escape(ticket['action_summary'])}</div>
-        {rescue_note}
-        {alarm_note}
+      <div class="steps">
+        <h2>1. What you own now, in dollars</h2>
+        <div class="field-grid">
+          {''.join(holding_inputs)}
+          <label class="field"><span>New cash to invest today</span>
+            <input class="holding-input" id="deposit-input" type="number" min="0" step="any" value="0" inputmode="decimal" /></label>
+        </div>
+        <h2>2. Confirm</h2>
+        <label class="confirm-label"><input id="confirm-toggle" type="checkbox" /> I updated these numbers today</label>
+        <div class="cell-sub" id="holdings-date"></div>
+        <h2>3. Place the orders in the box above, then press this</h2>
+        <button type="button" id="done-btn" class="btn-main" disabled>I placed these trades</button>
+        <button type="button" id="clear-holdings-btn" class="btn-ghost">Clear numbers</button>
+        <div class="cell-sub">Your numbers are saved only in this browser.</div>
       </div>
 
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Bucket</th>
-              <th>Ticker</th>
-              <th class="num">Price</th>
-              <th>Guppy + ROC Signal</th>
-              <th class="num">Trend / ROC Detail</th>
-              <th class="num">Trend Scale</th>
-              <th class="num">Target Portfolio</th>
-              <th class="num">This Week's Cash</th>
-              <th>Action Note</th>
-            </tr>
-          </thead>
-          <tbody>
-            {''.join(rows_html)}
-          </tbody>
-        </table>
-      </div>
-      <div class="calc-foot" id="calc-summary">Total allocated: $1,000 (100.0%)</div>
+      <details class="why">
+        <summary>Why, and the full table</summary>
+        <div class="freshness-bar">{''.join(pills)}</div>
+        <div class="action-banner" style="color:{banner_fg};background:{banner_bg};border-color:{banner_border};">
+          <div class="action-headline">{html.escape(ticket['action_headline'])}</div>
+          <div class="action-body">{html.escape(ticket['action_summary'])}</div>
+          {alarm_note}
+        </div>
+        <label class="toggle-label">
+          <input id="caution-toggle" type="checkbox"{checked_attr} />
+          Use Credit Alarm caution (experimental: rarely triggered before 2025, so barely tested)
+        </label>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr>
+              <th>Asset</th><th class="num">Price</th><th>Trend</th><th class="num">Target</th>
+              <th class="num">You own</th><th class="num">Target $</th><th class="num">Order</th><th>Note</th>
+            </tr></thead>
+            <tbody>{''.join(rows_html)}</tbody>
+          </table>
+        </div>
+      </details>
     </section>
     """
 
-    assets_json = json.dumps(js_assets).replace("</", "<\\/")
-    script_html = f"""
-    <script>
-      (function() {{
-        const ASSETS = {assets_json};
-        const input = document.getElementById("deposit-input");
-        const toggle = document.getElementById("caution-toggle");
-        const summary = document.getElementById("calc-summary");
-        if (!input || !toggle) return;
-
-        function fmtUsd(val) {{
-          return "$" + val.toLocaleString("en-US", {{ minimumFractionDigits: 0, maximumFractionDigits: 0 }});
-        }}
-
-        function update() {{
-          const raw = parseFloat(input.value);
-          const amt = (Number.isFinite(raw) && raw >= 0) ? raw : 0;
-          const useCaution = toggle.checked;
-          let sumPct = 0;
-          let sumUsd = 0;
-          ASSETS.forEach(function(a) {{
-            const w = useCaution ? a.caution : a.target;
-            const usd = amt * w;
-            sumPct += w * 100;
-            sumUsd += usd;
-            const pctEl = document.getElementById("alloc-pct-" + a.id);
-            const usdEl = document.getElementById("alloc-usd-" + a.id);
-            if (pctEl) pctEl.textContent = (w * 100).toFixed(1) + "%";
-            if (usdEl) usdEl.textContent = fmtUsd(usd);
-          }});
-          if (summary) {{
-            const modeLabel = useCaution ? "Credit-Alarm Extra Caution Split" : "Standard V3 Target Split";
-            summary.textContent = modeLabel + " · Total allocated: " + fmtUsd(sumUsd) + " (" + sumPct.toFixed(1) + "%)";
-          }}
-        }}
-
-        input.addEventListener("input", update);
-        toggle.addEventListener("change", update);
-        update();
-      }})();
-    </script>
-    """
+    config_json = json.dumps(config).replace("</", "<\\/")
+    script_html = "<script>\n" + _CALCULATOR_JS.replace("__CONFIG__", config_json) + "\n</script>"
     return section_html, script_html
 
 
+_CALCULATOR_JS = r"""
+(function() {
+  const CFG = __CONFIG__;
+  const ASSETS = CFG.assets;
+  const KEY = "gl_cockpit_v3_state", OLD_KEY = "gl_cockpit_v2_state";
+  const $ = function(id) { return document.getElementById(id); };
+  const cash = $("deposit-input"), caution = $("caution-toggle"), confirmBox = $("confirm-toggle"), doneBtn = $("done-btn");
+  let confirmedOn = "", current = null;
+
+  function today() {
+    const d = new Date();
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function usd(v) { return "$" + Math.round(Math.abs(v)).toLocaleString("en-US"); }
+  function sum(a) { return a.reduce(function(x, y) { return x + y; }, 0); }
+  function read(el) {
+    const t = String(el.value).trim();
+    if (t === "") return (el.validity && el.validity.badInput) ? NaN : 0;
+    const v = Number(t);
+    return Number.isFinite(v) && v >= 0 ? v : NaN;
+  }
+
+  // Same rule as needs_rebalance() in allocation_engine.py, checked after new cash is added.
+  function decide(h, newCash, w) {
+    const total = sum(h) + newCash;
+    const target = w.map(function(x) { return total * x; });
+    const none = w.map(function() { return 0; });
+    if (total <= 0) return { mode: "empty", trades: none, target: target, drift: 0, over: [] };
+    if (sum(h) <= 0) return { mode: "buy", trades: w.map(function(x) { return newCash * x; }), target: target, drift: 0, over: [] };
+    const need = target.map(function(t, i) { return Math.max(0, t - h[i]); });
+    const needSum = sum(need);
+    const buys = need.map(function(n, i) { return needSum > 0 ? newCash * n / needSum : newCash * w[i]; });
+    const after = h.map(function(x, i) { return (x + buys[i]) / total; });
+    const drift = 0.5 * sum(after.map(function(x, i) { return Math.abs(x - w[i]); }));
+    const over = [];
+    after.forEach(function(x, i) {
+      if (x > CFG.limitMult * w[i] && x > w[i] + CFG.limitAdd) over.push(i);
+    });
+    if (drift >= CFG.driftLimit || over.length) {
+      return { mode: "rebalance", trades: target.map(function(t, i) { return t - h[i]; }), target: target, drift: drift, over: over };
+    }
+    return { mode: newCash > 0 ? "buy" : "nothing", trades: buys, target: target, drift: drift, over: over };
+  }
+
+  function blockers() {
+    const out = CFG.blockReasons.slice();
+    const age = (Date.now() - Date.parse(CFG.builtAt)) / 86400000;
+    if (!(age <= CFG.maxPageAgeDays)) out.unshift("this page is " + Math.floor(age) + " days old");
+    return out;
+  }
+  function box(cls, title, body) {
+    $("today-box").className = "today-box " + cls;
+    $("today-title").textContent = title;
+    $("today-body").textContent = body;
+  }
+  function list(trades, sign) {
+    return ASSETS.map(function(a, i) { return { t: a.ticker, v: trades[i] * sign }; })
+      .filter(function(x) { return x.v >= 0.5; })
+      .sort(function(x, y) { return y.v - x.v; })
+      .map(function(x) { return x.t + " " + usd(x.v); }).join(", ");
+  }
+  function save() {
+    const h = {};
+    ASSETS.forEach(function(a) { h[a.id] = $("holding-" + a.id).value; });
+    try { localStorage.setItem(KEY, JSON.stringify({ holdings: h, confirmedOn: confirmedOn })); } catch (_e) {}
+  }
+  function load() {
+    try {
+      const st = JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(OLD_KEY) || "{}");
+      ASSETS.forEach(function(a) {
+        const v = parseFloat((st.holdings || {})[a.id]);
+        if (Number.isFinite(v) && v >= 0) $("holding-" + a.id).value = String(v);
+      });
+      confirmedOn = typeof st.confirmedOn === "string" ? st.confirmedOn : "";
+    } catch (_e) {}
+  }
+
+  function update() {
+    const w = ASSETS.map(function(a) { return caution.checked ? a.caution : a.target; });
+    const h = ASSETS.map(function(a) { return read($("holding-" + a.id)); });
+    const c = read(cash);
+    const valid = h.concat([c]).every(Number.isFinite);
+    const confirmed = confirmedOn === today();
+    const stop = blockers();
+    confirmBox.checked = confirmed;
+    $("holdings-date").textContent = confirmedOn ? "Numbers last confirmed: " + confirmedOn : "Numbers not confirmed yet";
+
+    const d = valid ? decide(h, c, w) : null;
+    current = null;
+    if (stop.length) {
+      box("today-stop", "Do not trade from this page", "Reason: " + stop.join("; ") + ". Run the monitor again to refresh it.");
+    } else if (!valid) {
+      box("today-stop", "Fix a number first", "Every box needs a dollar amount of zero or more.");
+    } else if (d.mode === "empty") {
+      box("today-wait", "Today: enter your holdings to get your instruction", "Type what each asset is worth now, plus any new cash, then tick the box.");
+    } else if (!confirmed) {
+      box("today-wait", "Today: check your numbers, then tick the box", "Orders stay hidden until you confirm that your holdings are up to date today.");
+    } else {
+      const sells = list(d.trades, -1), buys = list(d.trades, 1);
+      if (!sells && !buys) {
+        box("today-ok", "Today: do nothing", "You are within your limits. Check again after next Thursday's update.");
+      } else {
+        current = { h: h, trades: d.trades };
+        const parts = [];
+        if (sells) parts.push("SELL " + sells);
+        if (buys) parts.push("BUY " + buys);
+        let why = "Invest your new cash. Sell nothing.";
+        if (d.over.length) {
+          why = "You own far too much " + d.over.map(function(i) { return ASSETS[i].ticker; }).join(" and ") + " compared with target, so rebalance everything. Sell first, then buy.";
+        } else if (d.mode === "rebalance") {
+          why = "Your portfolio is " + (d.drift * 100).toFixed(1) + "% off target (limit " + (CFG.driftLimit * 100).toFixed(0) + "%). Sell first, then buy.";
+        }
+        box(sells ? "today-act" : "today-ok", "Today: " + parts.join(". Then "), why);
+      }
+    }
+    doneBtn.disabled = !current;
+
+    const showOrders = !stop.length && valid && confirmed && d.mode !== "empty";
+    ASSETS.forEach(function(a, i) {
+      const tot = valid ? sum(h) : 0;
+      const tr = showOrders ? d.trades[i] : 0;
+      $("alloc-pct-" + a.id).textContent = (w[i] * 100).toFixed(1) + "%";
+      $("own-pct-" + a.id).textContent = tot > 0 ? (h[i] / tot * 100).toFixed(1) + "%" : "\u2013";
+      $("target-usd-" + a.id).textContent = showOrders ? usd(d.target[i]) : "\u2013";
+      const el = $("trade-order-" + a.id);
+      el.textContent = !showOrders ? "\u2013" : tr >= 0.5 ? "Buy " + usd(tr) : tr <= -0.5 ? "Sell " + usd(tr) : "None";
+      el.className = "num " + (tr >= 0.5 ? "trade-buy" : tr <= -0.5 ? "trade-sell" : "trade-hold");
+    });
+  }
+
+  load();
+  ASSETS.forEach(function(a) {
+    $("holding-" + a.id).addEventListener("input", function() { save(); update(); });
+  });
+  cash.addEventListener("input", update);
+  caution.addEventListener("change", update);
+  confirmBox.addEventListener("change", function() { confirmedOn = confirmBox.checked ? today() : ""; save(); update(); });
+  // Record the new balances and clear the cash, so the same orders can never be shown twice.
+  doneBtn.addEventListener("click", function() {
+    update();
+    if (!current) return;
+    ASSETS.forEach(function(a, i) { $("holding-" + a.id).value = (current.h[i] + current.trades[i]).toFixed(2); });
+    cash.value = "0";
+    save(); update();
+  });
+  $("clear-holdings-btn").addEventListener("click", function() {
+    ASSETS.forEach(function(a) { $("holding-" + a.id).value = "0"; });
+    cash.value = "0"; confirmedOn = "";
+    save(); update();
+  });
+  document.addEventListener("visibilitychange", update);
+  setInterval(update, 60000);
+  document.querySelectorAll("details").forEach(function(d) {
+    d.addEventListener("toggle", function() { window.dispatchEvent(new Event("resize")); });
+  });
+  update();
+})();
+"""
+
+
 def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
-    """Build Section 3 HTML: 10-Year Point-in-Time Backtest, Model Proof & Return Matrix."""
+    """Build Section 3 HTML: 10-Year Approximate Point-in-Time Backtest, Ablation & Stress Checks."""
     import allocation_engine as ae
 
     bt = allocation_bundle["backtest"]
     dyn = bt["dynamic"]
     sta = bt["static"]
-    dca_s = bt["dca_static"]
     dca_a = bt["dca_active"]
-    cost_bps = bt.get("cost_bps", ae.TRADING_COST_BPS)
+    dca_sr = bt.get("dca_static_rebal", bt["dca_static"])
+    exb_v2, exb_st = bt["stress_checks"]["ex_btc"]["v2"], bt["stress_checks"]["ex_btc"]["static"]
+    tax_lo, tax_hi = (bt["after_tax"][r] for r in ae.TAX_RATES)
+    lo_pct, hi_pct = (f"{r * 100:.0f}%" for r in ae.TAX_RATES)
 
     bt_fig = ae.build_backtest_figure(bt)
     bt_chart_html = bt_fig.to_html(
@@ -1180,9 +1395,10 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
     )
 
     comp_rows = []
-    for idx, row in enumerate(bt.get("model_comparison", [])):
-        row_cls = ' class="winner-row"' if idx == 0 else ""
-        badge_html = ' <span class="pill pill-green">Winner</span>' if idx == 0 else ""
+    for row in bt.get("model_comparison", []):
+        is_winner = bool(row.get("is_winner", False))
+        row_cls = ' class="winner-row"' if is_winner else ""
+        badge_html = ' <span class="pill pill-muted">Best Sharpe in this test</span>' if is_winner else ""
         comp_rows.append(
             f"""<tr{row_cls}>
               <td><strong>{html.escape(row['name'])}</strong>{badge_html}</td>
@@ -1192,9 +1408,77 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
               <td class="num">{row['sharpe']:.2f}</td>
               <td class="num">{row['sortino']:.2f}</td>
               <td class="num">{row['ulcer_index']:.2f}</td>
+              <td class="num">{row['annual_turnover_pct']:.1f}%</td>
               <td class="num">{row['rebal_events']}</td>
             </tr>"""
         )
+
+    stress_rows_html = []
+    sc = bt.get("stress_checks", {})
+    rec5 = sc.get("recent_5y")
+    if rec5:
+        for key in ("v2", "legacy_v3", "pure_sma40", "static"):
+            r = rec5[key]
+            stress_rows_html.append(
+                f"""<tr>
+                  <td>Since 2022 ({html.escape(rec5['label'])})</td>
+                  <td><strong>{html.escape(r['name'])}</strong></td>
+                  <td class="num">{r['cagr_pct']:.1f}%</td>
+                  <td class="num">{r['max_dd_pct']:.1f}%</td>
+                  <td class="num">{r['sharpe']:.2f}</td>
+                  <td class="num">{r['calmar']:.2f}</td>
+                </tr>"""
+            )
+    hf = sc.get("high_friction_50bps")
+    if hf:
+        for key in ("v2", "legacy_v3", "static"):
+            r = hf[key]
+            stress_rows_html.append(
+                f"""<tr>
+                  <td>High Friction ({hf['cost_bps']:.0f} bps one-way)</td>
+                  <td><strong>{html.escape(r['name'])}</strong></td>
+                  <td class="num">{r['cagr_pct']:.1f}%</td>
+                  <td class="num">{r['max_dd_pct']:.1f}%</td>
+                  <td class="num">{r['sharpe']:.2f}</td>
+                  <td class="num">{r['calmar']:.2f}</td>
+                </tr>"""
+            )
+    exb = sc.get("ex_btc")
+    if exb:
+        for key in ("v2", "static"):
+            r = exb[key]
+            stress_rows_html.append(
+                f"""<tr>
+                  <td>Ex-BTC Attribution (BTC &rarr; SHY)</td>
+                  <td><strong>{html.escape(r['name'])}</strong></td>
+                  <td class="num">{r['cagr_pct']:.1f}%</td>
+                  <td class="num">{r['max_dd_pct']:.1f}%</td>
+                  <td class="num">{r['sharpe']:.2f}</td>
+                  <td class="num">{r['calmar']:.2f}</td>
+                </tr>"""
+            )
+
+    stress_table_html = ""
+    if stress_rows_html:
+        stress_table_html = f"""
+      <h3 class="sub-heading">Harder tests</h3>
+      <div class="table-wrap" style="margin-bottom:18px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Stress Test</th>
+              <th>Strategy</th>
+              <th class="num">CAGR</th>
+              <th class="num">Max DD</th>
+              <th class="num">Sharpe (ex-SHY)</th>
+              <th class="num">Calmar</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(stress_rows_html)}
+          </tbody>
+        </table>
+      </div>"""
 
     matrix_rows = []
     for row in bt["regime_matrix"]:
@@ -1229,31 +1513,31 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
     <section class="panel-section">
       <div class="section-head">
         <div>
-          <h2>3. 10-Year Point-in-Time Historical Proof</h2>
-          <p class="section-sub">{html.escape(bt['start_date'])} to {html.escape(bt['end_date'])} ({bt['weeks']} weeks) · Signal Wed &rarr; Execute Fri Close · net of {cost_bps:.0f} bps trading cost</p>
+          <h2>Backtest, not proof</h2>
+          <p class="section-sub">{html.escape(bt['start_date'])} to {html.escape(bt['end_date'])}. These rules were chosen on the same history that scores them, after trying several versions. Expect less in real use.</p>
         </div>
       </div>
 
       <div class="kpi-grid">
         <div class="card">
-          <div class="card-label">V3 Liquidity + Guppy + ROC</div>
-          <div class="card-value">{dyn['cagr_pct']:.1f}% <span class="unit-sm">CAGR</span></div>
-          <div class="card-sub">Max DD: <strong>{dyn['max_dd_pct']:.1f}%</strong> &middot; Calmar: <strong>{dyn['calmar']:.2f}</strong><br>Sharpe: {dyn['sharpe']:.2f} &middot; Sortino: {dyn['sortino']:.2f} &middot; Rebalances: {dyn['rebal_events']}</div>
+          <div class="card-label">This system, before tax</div>
+          <div class="card-value">{dyn['cagr_pct']:.1f}% <span class="unit-sm">a year</span></div>
+          <div class="card-sub">Worst drop: <strong>{dyn['max_dd_pct']:.1f}%</strong><br>Fixed mix: {sta['cagr_pct']:.1f}% a year, worst drop {sta['max_dd_pct']:.1f}%</div>
         </div>
         <div class="card">
-          <div class="card-label">Static Benchmark (10% Drift)</div>
-          <div class="card-value">{sta['cagr_pct']:.1f}% <span class="unit-sm">CAGR</span></div>
-          <div class="card-sub">Max DD: <strong>{sta['max_dd_pct']:.1f}%</strong> &middot; Calmar: <strong>{sta['calmar']:.2f}</strong><br>Sharpe: {sta['sharpe']:.2f} &middot; Sortino: {sta['sortino']:.2f} &middot; Rebalances: {sta['rebal_events']}</div>
+          <div class="card-label">Without Bitcoin</div>
+          <div class="card-value">{exb_v2['cagr_pct']:.1f}% <span class="unit-sm">a year</span></div>
+          <div class="card-sub">Worst drop: <strong>{exb_v2['max_dd_pct']:.1f}%</strong><br>Fixed mix: {exb_st['cagr_pct']:.1f}% a year, worst drop {exb_st['max_dd_pct']:.1f}%</div>
         </div>
         <div class="card">
-          <div class="card-label">Active Weekly DCA ($1k/wk)</div>
+          <div class="card-label">After {lo_pct} tax (estimate)</div>
+          <div class="card-value">{tax_lo['v2']['cagr_pct']:.1f}% <span class="unit-sm">a year</span></div>
+          <div class="card-sub">Fixed mix: {tax_lo['static']['cagr_pct']:.1f}% a year<br>At {hi_pct} tax: {tax_hi['v2']['cagr_pct']:.1f}% vs {tax_hi['static']['cagr_pct']:.1f}%</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Investing $1,000 a week, before tax</div>
           <div class="card-value">${dca_a['ending_value']:,.0f}</div>
-          <div class="card-sub">Return: <strong>{dca_a['total_return_pct']:+.1f}%</strong> on ${dca_a['total_contributed']:,.0f}<br>Max DD: {dca_a['max_dd_pct']:.1f}% &middot; {dca_a['rebal_events']} active rebalances</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Static Weekly DCA ($1k/wk)</div>
-          <div class="card-value">${dca_s['ending_value']:,.0f}</div>
-          <div class="card-sub">Return: <strong>{dca_s['total_return_pct']:+.1f}%</strong> on ${dca_s['total_contributed']:,.0f}<br>Max DD: {dca_s['max_dd_pct']:.1f}% &middot; Always buys fixed weights</div>
+          <div class="card-sub">From ${dca_a['total_contributed']:,.0f} paid in. Worst drop: {dca_a['max_dd_pct']:.1f}%<br>Fixed mix: ${dca_sr['ending_value']:,.0f}, worst drop {dca_sr['max_dd_pct']:.1f}%</div>
         </div>
       </div>
 
@@ -1261,7 +1545,7 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
         {bt_chart_html}
       </div>
 
-      <h3 class="sub-heading">Strategy Ablation: Why Liquidity + Guppy + ROC?</h3>
+      <h3 class="sub-heading">Compared with simpler rules</h3>
       <div class="table-wrap" style="margin-bottom:18px;">
         <table class="data-table">
           <thead>
@@ -1270,9 +1554,10 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
               <th class="num">CAGR</th>
               <th class="num">Max DD</th>
               <th class="num">Calmar</th>
-              <th class="num">Sharpe</th>
+              <th class="num">Sharpe (ex-SHY)</th>
               <th class="num">Sortino</th>
               <th class="num">Ulcer</th>
+              <th class="num">Turnover/Yr</th>
               <th class="num">Rebalances</th>
             </tr>
           </thead>
@@ -1281,8 +1566,8 @@ def _render_backtest_section(allocation_bundle: Dict[str, Any]) -> str:
           </tbody>
         </table>
       </div>
-
-      <h3 class="sub-heading">13-Week Forward Return Matrix by Confirmed Regime (Mean &amp; 10th-Percentile Tail)</h3>
+      {stress_table_html}
+      <h3 class="sub-heading">Average return over the next 13 weeks, by regime (p10 = bad case)</h3>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -1306,6 +1591,7 @@ def export_html_dashboard(
     output_path: Path = HTML_OUTPUT_PATH,
     boj_last_date: str = "N/A",
     allocation_bundle: Optional[Dict[str, Any]] = None,
+    built_at: Optional[datetime] = None,
 ) -> None:
     """Render and write the responsive dark-themed Allocation Cockpit HTML dashboard."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1327,7 +1613,8 @@ def export_html_dashboard(
     regime_weeks = int(latest["regime_weeks"]) if "regime_weeks" in df.columns and pd.notna(latest["regime_weeks"]) else 1
     credit_alarm = bool(latest["credit_alarm"]) if "credit_alarm" in df.columns and pd.notna(latest["credit_alarm"]) else False
     regime_fg, regime_bg = _regime_colors(regime)
-    updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    built_at = built_at or datetime.now(timezone.utc)
+    updated_utc = built_at.strftime("%Y-%m-%d %H:%M UTC")
     prov_count = int(df["is_provisional"].sum())
 
     fig = build_dashboard_figure(df)
@@ -1354,6 +1641,7 @@ def export_html_dashboard(
     kpi_smb_3m = _fmt_num(latest.get("smb_3m_roc_pct", latest.get("g3_3m_roc_pct")), "+.2f", suffix="%")
 
     kpi_move = _fmt_num(latest.get("move_index"), ".1f")
+    move_source_label = str(df.attrs.get("move_source", "^MOVE"))
     kpi_cm_6m = _fmt_num(latest.get("cm_6m_roc_pct"), "+.1f", suffix="%")
     kpi_sofr_vol = _fmt_num(latest.get("sofr_vol_bn"), ".2f", prefix="$", suffix="T/d", scale=1000.0)
     kpi_ccc = _fmt_num(latest["ccc_oas_pct"], ".2f", suffix="%")
@@ -1361,7 +1649,7 @@ def export_html_dashboard(
 
     ccc_style = ' style="color:#fca5a5;font-weight:700;"' if (pd.notna(latest["ccc_oas_pct"]) and float(latest["ccc_oas_pct"]) >= CREDIT_ALARM_CCC_OAS_PCT) else ""
     alarm_badge = (
-        '<span class="badge badge-alarm">CREDIT ALARM ACTIVE</span>'
+        '<span class="badge badge-alarm">Credit Alarm on (experimental)</span>'
         if credit_alarm
         else '<span class="badge badge-ok">Credit Normal</span>'
     )
@@ -1371,7 +1659,7 @@ def export_html_dashboard(
     action_js = ""
     backtest_html = ""
     if allocation_bundle is not None:
-        action_html, action_js = _render_action_and_calculator_section(allocation_bundle)
+        action_html, action_js = _render_action_and_calculator_section(allocation_bundle, built_at)
         backtest_html = _render_backtest_section(allocation_bundle)
         note = allocation_bundle.get("data_source_note", "")
         if note:
@@ -1382,7 +1670,7 @@ def export_html_dashboard(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Global Liquidity &amp; Capital Allocation Cockpit</title>
+  <title>Global Liquidity Monitor</title>
   <style>
     :root {{
       --bg: #020617;
@@ -1479,31 +1767,6 @@ def export_html_dashboard(
       gap: 12px;
       margin-bottom: 12px;
     }}
-    .calc-controls {{
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 13px;
-    }}
-    .deposit-label {{
-      font-size: 0.8rem;
-      color: var(--muted);
-      font-weight: 600;
-    }}
-    #deposit-input {{
-      width: 112px;
-      padding: 6px 9px;
-      border-radius: 7px;
-      border: 1px solid #334155;
-      background: #020617;
-      color: #f8fafc;
-      font-size: 0.92rem;
-      font-weight: 600;
-    }}
     .toggle-label {{
       display: inline-flex;
       align-items: center;
@@ -1512,6 +1775,40 @@ def export_html_dashboard(
       color: #cbd5e1;
       cursor: pointer;
     }}
+    .freshness-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }}
+    .holding-input {{
+      width: 102px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: #020617;
+      color: #f8fafc;
+      font-size: 0.85rem;
+      font-weight: 600;
+      text-align: right;
+    }}
+    .btn-ghost {{
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid #334155;
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .btn-ghost:hover {{
+      border-color: #64748b;
+      color: #f8fafc;
+    }}
+    .trade-buy {{ color: #6ee7b7; font-weight: 700; white-space: nowrap; }}
+    .trade-sell {{ color: #fca5a5; font-weight: 700; white-space: nowrap; }}
+    .trade-hold {{ color: var(--muted); white-space: nowrap; }}
     .action-banner {{
       border: 1px solid;
       border-radius: 12px;
@@ -1533,11 +1830,6 @@ def export_html_dashboard(
       font-size: 0.8rem;
       font-weight: 600;
       color: #fca5a5;
-    }}
-    .rescue-note {{
-      margin-top: 7px;
-      font-size: 0.8rem;
-      color: #a7f3d0;
     }}
     .winner-row td {{
       background: rgba(56, 189, 248, 0.08);
@@ -1620,10 +1912,6 @@ def export_html_dashboard(
       color: #cbd5e1;
       min-width: 190px;
     }}
-    .highlight-cell {{
-      color: #38bdf8;
-      font-weight: 700;
-    }}
     .pill {{
       display: inline-block;
       padding: 3px 9px;
@@ -1636,6 +1924,25 @@ def export_html_dashboard(
     .pill-red {{ color: #fca5a5; background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.5); }}
     .pill-amber {{ color: #fcd34d; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.5); }}
     .pill-muted {{ color: #cbd5e1; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.4); }}
+    .today-box {{ border: 2px solid; border-radius: 14px; padding: 20px 22px; margin-bottom: 16px; }}
+    .today-title {{ font-size: 1.5rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }}
+    .today-body {{ margin-top: 6px; font-size: 1rem; color: #e2e8f0; line-height: 1.5; }}
+    .today-wait {{ background: rgba(148, 163, 184, 0.10); border-color: #64748b; }}
+    .today-ok {{ background: rgba(16, 185, 129, 0.14); border-color: #10b981; }}
+    .today-act {{ background: rgba(245, 158, 11, 0.14); border-color: #f59e0b; }}
+    .today-stop {{ background: rgba(239, 68, 68, 0.18); border-color: #ef4444; }}
+    .steps {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }}
+    .steps h2 {{ margin: 16px 0 8px; font-size: 1rem; }}
+    .steps h2:first-child {{ margin-top: 0; }}
+    .field-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }}
+    .field span {{ display: block; margin-bottom: 4px; font-size: 0.85rem; color: #cbd5e1; }}
+    .field .holding-input {{ width: 100%; padding: 9px 10px; font-size: 1rem; }}
+    .confirm-label {{ display: inline-flex; align-items: center; gap: 8px; font-size: 1rem; cursor: pointer; }}
+    .confirm-label input {{ width: 19px; height: 19px; }}
+    .btn-main {{ padding: 9px 16px; border-radius: 8px; border: 0; background: #38bdf8; color: #020617; font-size: 0.95rem; font-weight: 700; cursor: pointer; }}
+    .btn-main:disabled {{ background: #334155; color: #94a3b8; cursor: not-allowed; }}
+    .why summary {{ cursor: pointer; padding: 8px 0; font-weight: 600; color: #cbd5e1; }}
+    .why .toggle-label {{ margin-bottom: 12px; }}
     .regime-dot {{
       display: inline-block;
       width: 9px;
@@ -1646,12 +1953,6 @@ def export_html_dashboard(
     .ret-pos {{ color: #6ee7b7; }}
     .ret-neg {{ color: #fca5a5; }}
     .ret-flat {{ color: #e2e8f0; }}
-    .calc-foot {{
-      margin-top: 8px;
-      font-size: 0.79rem;
-      color: var(--muted);
-      text-align: right;
-    }}
     .chart-shell {{
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1678,16 +1979,15 @@ def export_html_dashboard(
       body {{ padding: 12px; }}
       h1 {{ font-size: 1.25rem; }}
       .card-value {{ font-size: 1.26rem; }}
-      .calc-foot {{ text-align: left; }}
-    }}
+      }}
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <div>
-        <h1>Global Liquidity &amp; Capital Allocation Cockpit</h1>
-        <p class="subtitle">Howell Balance-Sheet Capacity (Shadow Monetary Base &times; Collateral Multiplier) + Weekly Guppy/ROC &middot; Point-in-Time Proof</p>
+        <h1>Global Liquidity Monitor</h1>
+        <p class="subtitle">One instruction a week. A Howell-inspired approximation, not his model.</p>
       </div>
       <div class="header-meta">
         <span class="badge">{html.escape(regime)} &middot; Wk {regime_weeks}</span>
@@ -1701,19 +2001,19 @@ def export_html_dashboard(
     <section class="panel-section">
       <div class="section-head">
         <div>
-          <h2>2. Howell Balance-Sheet Capacity Monitor (V4)</h2>
+          <h2>Liquidity monitor (Howell-inspired)</h2>
           <p class="section-sub">Shadow Monetary Base Velocity (40%) &middot; Collateral Mult &amp; Shadow Leverage (35%) &middot; Offshore USD &amp; Plumbing (25%) &middot; 2W confirmation</p>
         </div>
       </div>
 
       <div class="kpi-grid">
         <div class="card">
-          <div class="card-label">Howell Capacity Composite</div>
+          <div class="card-label">Liquidity score</div>
           <div class="card-value">{html.escape(kpi_comp)}</div>
           <div class="card-sub">1W Delta: {html.escape(kpi_comp_1w)} pts &middot; 4W Delta: {html.escape(kpi_comp_4w)} pts<br>Confirmed Regime: Week {regime_weeks}</div>
         </div>
         <div class="card">
-          <div class="card-label">Howell 3 Pillars (0–100)</div>
+          <div class="card-label">Three parts (0–100)</div>
           <div class="card-value">{html.escape(kpi_smb_score)} <span class="unit-sm">SMB Vel</span></div>
           <div class="card-sub">SMB (40%): {html.escape(kpi_smb_score)} &middot; Collateral &amp; Lev (35%): {html.escape(kpi_cap_score)}<br>Plumbing (25%): {html.escape(kpi_plumb_score)} &middot; 3M Inflection: {html.escape(kpi_inf)}</div>
         </div>
@@ -1724,7 +2024,7 @@ def export_html_dashboard(
         </div>
         <div class="card">
           <div class="card-label">Collateral &amp; Repo Plumbing</div>
-          <div class="card-value">{html.escape(kpi_move)} <span class="unit-sm">^MOVE</span></div>
+          <div class="card-value">{html.escape(kpi_move)} <span class="unit-sm">{html.escape(move_source_label)}</span></div>
           <div class="card-sub">CM 6M ROC: {html.escape(kpi_cm_6m)} &middot; Repo Vol*: {html.escape(kpi_sofr_vol)}<br><span{ccc_style}>CCC OAS*: {html.escape(kpi_ccc)}</span> &middot; SOFR&minus;EFFR*: {html.escape(kpi_sofr_effr)}</div>
         </div>
       </div>
@@ -1737,22 +2037,20 @@ def export_html_dashboard(
     {backtest_html}
 
     <footer>
-      <strong>Methodology &amp; Formulas (Howell Balance-Sheet Capacity V4):</strong>
-      <code>Shadow Monetary Base (SMB) = G3 Central Banks + Foreign Custody (WMTSECL1/1000) + Shadow MMF Pool (WRMFNS)</code> (Billions USD), where
-      <code>G3 = (WALCL/1000 &minus; WDTGAL/1000 &minus; RRPONTSYD) + (ECBASSETSW/1000 &times; DEXUSEU) + (JPNASSETS/10 &divide; DEXJPUS)</code>.
-      <strong>Collateral Multiplier</strong> = <code>1 / (1 + ^MOVE/100)</code> (falls back to 20D trading-day realized <code>DGS10</code> vol if Yahoo <code>^MOVE</code> is unavailable).
-      Composite weights (252W rolling percentiles):
-      <strong>SMB Velocity (40%)</strong> = 55% 6M ROC + 45% 3M ROC;
-      <strong>Collateral &amp; Leverage (35%)</strong> = 45% CM 6M ROC + 20% CM 3M ROC + 35% inverted <code>NFCILEVERAGE</code> 26W change;
-      <strong>Offshore USD &amp; Plumbing (25%, inverted)</strong> = 35% <code>DTWEXBGS</code> 6M ROC + 25% <code>^MOVE</code> level + 20% <code>BAA10Y</code> + 20% <code>NFCI</code>.
-      <strong>Hysteresis Confirmation:</strong> Regimes require 2 consecutive weeks to switch (deadbands: Expansion hold &ge;55, Contraction hold &lt;45, Stress hold &lt;25), except acute Stress (<code>plumbing &lt; 12</code>), which triggers immediately.
-      Dashed trailing line marks the <code>{prov_count}</code> most recent week(s) past the latest monthly BOJ release (<code>{html.escape(boj_last_date)}</code>).
-      *<strong>Tactical Watch / Credit Alarm:</strong> <code>SOFRVOL</code> displays daily Treasury repo volume; Credit Alarm fires when <code>BAMLH0A3HYC &ge; 10.0%</code> or <code>SOFR&minus;DFF &ge; +15 bps</code> without distorting the 10-year composite.
-      <strong>Point-in-Time Execution (V3):</strong> Macro and technical signals observed on H.4.1 Wednesdays (released Thu 4:30pm ET) execute at Friday closes (Wed + 2 days), net of 10 bps one-way trading cost per unit of turnover.
-      Each risky bucket is scaled continuously by <code>0.5 &times; GMMA Order + 0.5 &times; ROC(13W/26W) Score</code>, where <strong>Weekly GMMA</strong> is the 12-EMA ribbon (short 3/5/8/10/12/15W, long 30/35/40/45/50/60W) and <strong>ROC Score</strong> averages whether 13W and 26W returns are positive.
-      <strong>3M Inflection Rescue</strong> upgrades Stress / Risk-Off to Neutral / Chop when blended 3M SMB/CM inflection reaches the &ge;70th percentile.
-      <strong>Leader Rotation</strong> recycles 50% of broken-asset cash into the top-2 full-bull volatility-adjusted momentum leaders (capped at +15% per asset) only during Expansion/Neutral when Credit Alarm is inactive.
-      Active portfolio rebalancing uses a 10% L1/2 drift tolerance. Historical backtest results are hypothetical research outputs — not personalized financial or tax advice.
+      <strong>Not personal financial or tax advice.</strong> Hypothetical results.
+      <details class="why"><summary>Method notes</summary>
+      <p><strong>Liquidity score.</strong> Built from free public data in the style of Michael Howell's work. It is not his model: it leaves out China's central bank and private collateral data.
+      <code>Shadow Monetary Base = Fed (WALCL &minus; WDTGAL &minus; RRPONTSYD) + ECB (ECBASSETSW &times; DEXUSEU) + BOJ (JPNASSETS &divide; DEXJPUS) + foreign custody (WMTSECL1) + retail money funds (WRMFNS)</code>.
+      Each part is a 252-week percentile: base growth 40% (55% 6-month, 45% 3-month); collateral and leverage 35% (45% and 20% from 6- and 3-month change in <code>1 / (1 + ^MOVE/100)</code>, 35% inverted <code>NFCILEVERAGE</code> 26-week change); plumbing 25%, inverted (35% <code>DTWEXBGS</code>, 25% <code>^MOVE</code>, 20% <code>BAA10Y</code>, 20% <code>NFCI</code>).
+      If <code>^MOVE</code> is missing, the whole history switches to realized 10-year yield volatility.</p>
+      <p><strong>Regimes</strong> need two weeks in a row to change, except severe stress (plumbing below 12). The dashed line marks the {prov_count} week(s) after the latest BOJ figure ({html.escape(boj_last_date)}).</p>
+      <p><strong>Trends</strong> are confirmed only on Wednesday closes. Two in a row at or below the 40-week average halve that asset's target. The live page and the backtest use the same rule.</p>
+      <p><strong>Selling rule.</strong> Rebalance when the portfolio is 15% or more off target, or one asset is above twice its target and 5 or more points over it.</p>
+      <p><strong>Credit Alarm (experimental)</strong> turns on when CCC junk bond spreads (<code>BAMLH0A3HYC</code>) reach 10% or <code>SOFR &minus; DFF</code> reaches 15 bps. FRED keeps only about three years of the junk bond data, so it is untested in the 2020 and 2022 falls. It moves up to 10 points from SPY and BTC-USD into SHY, or half into GLD when gold is not falling.</p>
+      <p><strong>Bitcoin.</strong> BTC-USD is the spot price. A spot Bitcoin ETF such as <code>IBIT</code> can stand in for it.</p>
+      <p><strong>Backtest.</strong> Wednesday signals, Friday closes, 10 bps cost each way. Release dates: <code>JPNASSETS</code> +35 days, <code>DTWEXBGS</code> +5 days, <code>WRMFNS</code> on the Fed's monthly calendar. Later revisions to Chicago Fed data are not modeled. The tax estimate applies one flat rate to realized gains each year. It ignores lower long-term rates, which would help the fixed mix more, and tax on SHY interest.</p>
+      <p><strong>Block rules.</strong> Orders are hidden if this page is over 7 days old, any price was over 4 days old when it was built, or you have not confirmed your holdings today.</p>
+      </details>
     </footer>
   </div>
   {action_js}
@@ -1764,6 +2062,7 @@ def export_html_dashboard(
 
 def main() -> None:
     api_key = get_api_key()
+    as_of_date = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
     print(f"Fetching {len(FRED_SERIES)} series from FRED (start: {OBSERVATION_START})...")
 
     raw_series: Dict[str, pd.Series] = {}
@@ -1783,64 +2082,78 @@ def main() -> None:
     import allocation_engine as ae
 
     print("Fetching ^MOVE bond volatility index from Yahoo Finance...")
-    move_series, move_note = ae.fetch_move_series()
+    move_series, move_note = ae.fetch_move_series(as_of_date=as_of_date)
     print(f"  ^MOVE          {move_note}")
 
-    df = build_liquidity_dataset(raw_series, check_freshness=True, move_series=move_series)
+    df = build_liquidity_dataset(
+        raw_series,
+        check_freshness=True,
+        move_series=move_series,
+        apply_publication_lags=True,
+        as_of_date=as_of_date,
+    )
     boj_last_date = raw_series["JPNASSETS"].index.max().strftime("%Y-%m-%d")
     export_csv(df, DATA_OUTPUT_PATH)
 
-    allocation_bundle: Optional[Dict[str, Any]] = None
-    try:
-        print(f"Fetching {len(ae.ASSET_TICKERS)} market series from Yahoo Finance...")
-        prices_df, data_source_note = ae.fetch_market_prices()
-        print(f"  Market data    {data_source_note}")
-        alloc_data = ae.compute_allocation_data(df, prices_df)
-        backtest = ae.run_point_in_time_backtest(df, alloc_data)
-        ticket = ae.build_weekly_action_ticket(df, alloc_data, data_source_note=data_source_note)
-        ae.export_allocation_history(df, alloc_data, backtest, ae.ALLOCATION_HISTORY_PATH)
-        allocation_bundle = {
-            "ticket": ticket,
-            "backtest": backtest,
-            "data_source_note": f"{data_source_note} · {move_note}",
-        }
-    except Exception as exc:
-        print(f"  WARNING: Allocation engine skipped ({exc})")
+    # Fail loudly (non-zero exit) if market prices or allocation engine fail so CI never
+    # deploys a gutted dashboard missing Sections 1 & 3.
+    print(f"Fetching {len(ae.ASSET_TICKERS)} market series from Yahoo Finance...")
+    prices_df, data_source_note = ae.fetch_market_prices(as_of_date=as_of_date)
+    print(f"  Market data    {data_source_note}")
+    alloc_data = ae.compute_allocation_data(df, prices_df)
+    backtest = ae.run_point_in_time_backtest(df, alloc_data)
+    built_at = datetime.now(timezone.utc)
+    ticket = ae.build_weekly_action_ticket(
+        df, alloc_data, data_source_note=data_source_note, as_of_date=as_of_date
+    )
+    ae.export_allocation_history(df, alloc_data, backtest, ae.ALLOCATION_HISTORY_PATH)
+    allocation_bundle: Dict[str, Any] = {
+        "ticket": ticket,
+        "backtest": backtest,
+        "data_source_note": f"{data_source_note} · {move_note}",
+    }
 
     export_html_dashboard(
         df,
         HTML_OUTPUT_PATH,
         boj_last_date=boj_last_date,
         allocation_bundle=allocation_bundle,
+        built_at=built_at,
     )
+    ae.append_ticket_log(ticket, built_at.strftime("%Y-%m-%d %H:%M"))
 
     latest = df.iloc[-1]
     latest_date = df.index[-1].strftime("%Y-%m-%d")
     alarm_str = "ACTIVE" if bool(latest["credit_alarm"]) else "Normal"
     print(
         f"\nDone! H.4.1: {latest_date} | BOJ: {boj_last_date} | "
-        f"Howell Composite: {latest['composite']:.1f}/100 ({latest['regime']}, Wk {int(latest['regime_weeks'])}) | "
+        f"Liquidity score: {latest['composite']:.1f}/100 ({latest['regime']}, Wk {int(latest['regime_weeks'])}) | "
         f"Credit Alarm: {alarm_str}\n"
         f"  Pillars : SMB Vel {latest['smb_score']:.1f} | Collateral & Lev {latest['capacity_score']:.1f} | "
         f"Plumbing {latest['plumbing_score']:.1f} | "
-        f"SMB ${latest['shadow_monetary_base_bn'] / 1000.0:.2f}T | MOVE {latest['move_index']:.1f}"
+        f"SMB ${latest['shadow_monetary_base_bn'] / 1000.0:.2f}T | "
+        f"{df.attrs.get('move_source', '^MOVE')} {latest['move_index']:.1f}"
     )
-    if allocation_bundle is not None:
-        t = allocation_bundle["ticket"]
-        use_caution = bool(t["credit_alarm"])
-        split_str = " | ".join(
-            f"{a['ticker']} {(a['caution_weight'] if use_caution else a['target_weight']) * 100.0:.0f}%"
-            for a in t["assets"]
-        )
-        print(f"  Action  : {t['action_status']}")
-        print(f"  Split   : {split_str} ({'caution' if use_caution else 'standard'})")
-        bt = allocation_bundle["backtest"]
-        print(
-            f"  Backtest: V3 Guppy+ROC {bt['dynamic']['cagr_pct']:.1f}% CAGR / {bt['dynamic']['max_dd_pct']:.1f}% MaxDD "
-            f"(Calmar {bt['dynamic']['calmar']:.2f}) vs Static {bt['static']['cagr_pct']:.1f}% / "
-            f"{bt['static']['max_dd_pct']:.1f}% (Calmar {bt['static']['calmar']:.2f})"
-        )
-        print(f"  AllocCSV: {ae.ALLOCATION_HISTORY_PATH}")
+    t = allocation_bundle["ticket"]
+    use_caution = bool(t["credit_alarm"])
+    split_str = " | ".join(
+        f"{a['ticker']} {(a['caution_weight'] if use_caution else a['target_weight']) * 100.0:.1f}%"
+        for a in t["assets"]
+    )
+    print(f"  Market  : {t['market_as_of_date']} | Macro lag: {t['macro_lag_days']}d | Provisional: {t['is_provisional']}")
+    print(f"  Status  : {t['action_status']}")
+    for reason in t["block_reasons"]:
+        print(f"  BLOCKED : {reason}")
+    print(f"  Split   : {split_str} ({'caution' if use_caution else 'standard'})")
+    bt = allocation_bundle["backtest"]
+    print(
+        f"  Backtest: This system {bt['dynamic']['cagr_pct']:.1f}% CAGR / {bt['dynamic']['max_dd_pct']:.1f}% MaxDD "
+        f"(Sharpe {bt['dynamic']['sharpe']:.2f}, Turn {bt['dynamic']['annual_turnover_pct']:.1f}%) vs "
+        f"Fixed mix {bt['static']['cagr_pct']:.1f}% / {bt['static']['max_dd_pct']:.1f}% "
+        f"(Sharpe {bt['static']['sharpe']:.2f})"
+    )
+    print(f"  AllocCSV: {ae.ALLOCATION_HISTORY_PATH}")
+    print(f"  Tickets : {ae.TICKET_LOG_PATH}")
     print(f"  CSV     : {DATA_OUTPUT_PATH}")
     print(f"  HTML    : {HTML_OUTPUT_PATH}")
 
