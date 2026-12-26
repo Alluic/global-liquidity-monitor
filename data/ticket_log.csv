@@ -1,6 +1,7 @@
 built_utc,macro_date,trend_date,oldest_price_date,regime,regime_weeks,credit_alarm,status,block_reasons,spy_price,spy_target_pct,btc_usd_price,btc_usd_target_pct,gld_price,gld_target_pct,dbc_price,dbc_target_pct,shy_price,shy_target_pct
 2026-12-26 11:56,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49233.4609,0.83,332.44,12.5,28.3,7.5,81.13,75.0
 2026-12-26 12:12,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49246.8203,0.83,332.44,12.5,28.3,7.5,81.13,75.0
+2026-12-26 12:17,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49210.8516,0.83,332.44,12.5,28.3,7.5,81.13,75.0
 2026-12-26 12:30,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49219.8086,0.83,332.44,12.5,28.3,7.5,81.13,75.0
 2026-12-26 12:36,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49225.1406,0.83,332.44,12.5,28.3,7.5,81.13,75.0
 2026-12-26 12:51,2026-12-16,2026-12-23,2026-12-24,Contraction (Headwind),12,True,DEFENSIVE TARGETS,,740.23,4.17,49203.8008,0.83,332.44,12.5,28.3,7.5,81.13,75.0
